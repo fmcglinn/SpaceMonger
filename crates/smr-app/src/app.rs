@@ -1,0 +1,585 @@
+//! Main window: toolbar, breadcrumb, treemap and status bar.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, Key, Modifiers, RichText};
+use smr_core::{
+    Kind, Layout, LayoutParams, NodeId, ROOT, Rect, Scan, ScanOptions, SizeMode, Tree, format,
+    layout,
+};
+
+use crate::autoshot::Autoshot;
+use crate::treemap;
+
+/// While a scan runs, re-lay out at most this often.
+const LIVE_RELAYOUT: Duration = Duration::from_millis(250);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LayoutKey {
+    zoom: NodeId,
+    w: i32,
+    h: i32,
+    mode: SizeMode,
+    density: i32,
+    header: i32,
+    generation: u64,
+}
+
+pub struct SmrApp {
+    root_path: Option<PathBuf>,
+    scan: Option<Scan>,
+    tree: Option<Arc<RwLock<Tree>>>,
+    started: Instant,
+    finished_in: Option<Duration>,
+
+    zoom: NodeId,
+    /// After a rescan, zoom back to this path (relative to the root) once it appears.
+    pending_zoom: Option<PathBuf>,
+    selected: Option<NodeId>,
+    /// Box the context menu was opened on.
+    menu_target: Option<NodeId>,
+
+    mode: SizeMode,
+    density: i32,
+
+    layout: Layout,
+    layout_key: Option<LayoutKey>,
+    layout_at: Instant,
+
+    error: Option<String>,
+    title: String,
+    autoshot: Option<Autoshot>,
+}
+
+impl SmrApp {
+    pub fn new(cc: &eframe::CreationContext<'_>, path: Option<PathBuf>) -> Self {
+        let _ = cc;
+        let mut app = SmrApp {
+            root_path: None,
+            scan: None,
+            tree: None,
+            started: Instant::now(),
+            finished_in: None,
+            zoom: ROOT,
+            pending_zoom: None,
+            selected: None,
+            menu_target: None,
+            mode: SizeMode::Allocated,
+            density: 0,
+            layout: Layout::default(),
+            layout_key: None,
+            layout_at: Instant::now(),
+            error: None,
+            title: String::new(),
+            autoshot: Autoshot::from_env(),
+        };
+        if let Some(p) = path {
+            app.start_scan(p);
+            // Debug aid alongside SMR_SCREENSHOT: open zoomed into this subfolder.
+            app.pending_zoom = std::env::var_os("SMR_ZOOM").map(PathBuf::from);
+        }
+        app
+    }
+
+    fn start_scan(&mut self, path: PathBuf) {
+        let path = std::fs::canonicalize(&path).unwrap_or(path);
+        match Scan::start(&path, ScanOptions::default()) {
+            Ok(scan) => {
+                self.tree = Some(Arc::clone(&scan.tree));
+                self.scan = Some(scan);
+                self.root_path = Some(path);
+                self.started = Instant::now();
+                self.finished_in = None;
+                self.zoom = ROOT;
+                self.selected = None;
+                self.menu_target = None;
+                self.layout_key = None;
+                self.error = None;
+            }
+            Err(e) => self.error = Some(format!("{}: {e}", path.display())),
+        }
+    }
+
+    fn rescan(&mut self) {
+        let Some(root) = self.root_path.clone() else {
+            return;
+        };
+        let rel = self.tree.as_ref().and_then(|t| {
+            let t = t.read().ok()?;
+            t.path(self.zoom)
+                .strip_prefix(&root)
+                .ok()
+                .map(Path::to_path_buf)
+        });
+        self.start_scan(root);
+        self.pending_zoom = rel.filter(|r| !r.as_os_str().is_empty());
+    }
+
+    fn cancel_scan(&mut self) {
+        if let Some(s) = &self.scan {
+            s.cancel();
+        }
+    }
+
+    fn scanning(&self) -> bool {
+        self.scan.as_ref().is_some_and(|s| !s.is_done())
+    }
+
+    fn open_dialog(&mut self) {
+        let mut dlg = rfd::FileDialog::new();
+        if let Some(p) = &self.root_path {
+            dlg = dlg.set_directory(p);
+        }
+        if let Some(p) = dlg.pick_folder() {
+            self.start_scan(p);
+        }
+    }
+
+    fn zoom_to(&mut self, id: NodeId) {
+        self.zoom = id;
+        self.selected = None;
+        self.pending_zoom = None;
+    }
+
+    fn zoom_out(&mut self, tree: &Tree) {
+        if let Some(p) = tree.node(self.zoom).parent {
+            let from = self.zoom;
+            self.zoom_to(p);
+            self.selected = Some(from);
+        }
+    }
+
+    fn params(&self, ui: &egui::Ui) -> LayoutParams {
+        let mut p = LayoutParams::with_density(self.density);
+        let line_h = ui.fonts_mut(|f| f.row_height(&treemap::box_font()));
+        p.header = line_h.ceil() as i32 + 2;
+        p
+    }
+
+    fn ensure_layout(&mut self, tree: &Tree, ui: &egui::Ui) {
+        let size = ui.available_size();
+        let params = self.params(ui);
+        let key = LayoutKey {
+            zoom: self.zoom,
+            w: size.x.floor() as i32 - 1,
+            h: size.y.floor() as i32 - 1,
+            mode: self.mode,
+            density: self.density,
+            header: params.header,
+            generation: tree.generation(),
+        };
+        if let Some(old) = self.layout_key {
+            let only_data_changed = LayoutKey {
+                generation: old.generation,
+                ..key
+            } == old;
+            if old == key || (only_data_changed && self.layout_at.elapsed() < LIVE_RELAYOUT) {
+                return;
+            }
+        }
+        self.layout = layout(
+            tree,
+            self.zoom,
+            Rect::new(0, 0, key.w, key.h),
+            &params,
+            self.mode,
+        );
+        self.layout_key = Some(key);
+        self.layout_at = Instant::now();
+    }
+
+    fn handle_keys(&mut self, ctx: &egui::Context) {
+        let (open, rescan, up, top, esc, enter) = ctx.input_mut(|i| {
+            (
+                i.consume_key(Modifiers::COMMAND, Key::O),
+                i.consume_key(Modifiers::COMMAND, Key::R)
+                    || i.consume_key(Modifiers::NONE, Key::F5),
+                i.consume_key(Modifiers::NONE, Key::Backspace)
+                    || i.consume_key(Modifiers::ALT, Key::ArrowUp),
+                i.consume_key(Modifiers::NONE, Key::Home),
+                i.consume_key(Modifiers::NONE, Key::Escape),
+                i.consume_key(Modifiers::NONE, Key::Enter),
+            )
+        });
+        if open {
+            self.open_dialog();
+        }
+        if rescan {
+            self.rescan();
+        }
+        let Some(tree) = self.tree.clone() else {
+            return;
+        };
+        let t = tree.read().expect("tree lock poisoned");
+        if up {
+            self.zoom_out(&t);
+        }
+        if top {
+            self.zoom_to(ROOT);
+        }
+        if esc {
+            if self.scanning() {
+                self.cancel_scan();
+            } else {
+                self.selected = None;
+            }
+        }
+        if enter
+            && let Some(s) = self.selected
+            && t.node(s).kind == Kind::Dir
+        {
+            self.zoom_to(s);
+        }
+    }
+
+    fn toolbar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            if ui
+                .button("📂 Open…")
+                .on_hover_text("Open a folder (⌘O / Ctrl+O)")
+                .clicked()
+            {
+                self.open_dialog();
+            }
+            let has_tree = self.tree.is_some();
+            if self.scanning() {
+                if ui
+                    .button("⏹ Stop")
+                    .on_hover_text("Stop scanning (Esc)")
+                    .clicked()
+                {
+                    self.cancel_scan();
+                }
+            } else if ui
+                .add_enabled(has_tree, egui::Button::new("⟳ Rescan"))
+                .on_hover_text("Scan again (F5)")
+                .clicked()
+            {
+                self.rescan();
+            }
+            ui.separator();
+            let can_up = self.zoom != ROOT;
+            if ui
+                .add_enabled(can_up, egui::Button::new("⬆ Up"))
+                .on_hover_text("Zoom out (Backspace)")
+                .clicked()
+                && let Some(tree) = self.tree.clone()
+            {
+                self.zoom_out(&tree.read().expect("tree lock poisoned"));
+            }
+            if ui
+                .add_enabled(can_up, egui::Button::new("⏫ Top"))
+                .on_hover_text("Zoom out fully (Home)")
+                .clicked()
+            {
+                self.zoom_to(ROOT);
+            }
+            ui.separator();
+            egui::ComboBox::from_id_salt("size_mode")
+                .selected_text(match self.mode {
+                    SizeMode::Allocated => "Size on disk",
+                    SizeMode::Apparent => "File length",
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.mode, SizeMode::Allocated, "Size on disk");
+                    ui.selectable_value(&mut self.mode, SizeMode::Apparent, "File length");
+                });
+            ui.label("Density");
+            ui.add(egui::Slider::new(&mut self.density, -3..=3).show_value(false));
+        });
+    }
+
+    fn breadcrumb(&mut self, ui: &mut egui::Ui, tree: &Tree) {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            let chain = tree.ancestry(self.zoom);
+            for (i, &id) in chain.iter().enumerate() {
+                if i > 0 {
+                    ui.label(RichText::new("›").weak());
+                }
+                let label = if id == ROOT {
+                    tree.root_path().display().to_string()
+                } else {
+                    tree.name(id).to_string_lossy().into_owned()
+                };
+                let current = id == self.zoom;
+                if ui.selectable_label(current, label).clicked() && !current {
+                    self.zoom_to(id);
+                }
+            }
+            ui.label(
+                RichText::new(format!(
+                    "  {}",
+                    format::size(tree.size(self.zoom, self.mode))
+                ))
+                .weak(),
+            );
+        });
+    }
+
+    fn status_bar(&mut self, ui: &mut egui::Ui, tree: Option<&Tree>) {
+        ui.horizontal(|ui| {
+            if let Some(err) = &self.error {
+                ui.colored_label(ui.visuals().error_fg_color, err);
+                return;
+            }
+            let (Some(scan), Some(tree)) = (&self.scan, tree) else {
+                ui.label("No folder open");
+                return;
+            };
+            let p = &scan.progress;
+            let files = p.files.load(Ordering::Relaxed);
+            let dirs = p.dirs.load(Ordering::Relaxed);
+            let errors = p.errors.load(Ordering::Relaxed);
+            let total = format::size(tree.size(ROOT, self.mode));
+            if !scan.is_done() {
+                ui.spinner();
+                ui.label(format!(
+                    "Scanning… {} files, {} folders, {}  ({:.0?})",
+                    format::count(files),
+                    format::count(dirs),
+                    total,
+                    self.started.elapsed()
+                ));
+            } else {
+                let took = *self
+                    .finished_in
+                    .get_or_insert_with(|| self.started.elapsed());
+                let mut s = format!(
+                    "{} in {} files, {} folders  ·  scanned in {:.1?}",
+                    total,
+                    format::count(files),
+                    format::count(dirs),
+                    took
+                );
+                if p.cancelled.load(Ordering::Relaxed) {
+                    s.push_str("  ·  stopped early, totals are partial");
+                }
+                ui.label(s);
+            }
+            if errors > 0 {
+                ui.label(
+                    RichText::new(format!("·  {} unreadable", format::count(errors)))
+                        .color(ui.visuals().warn_fg_color),
+                )
+                .on_hover_text(
+                    "Folders that could not be read (permissions). Their contents are not counted.",
+                );
+            }
+            if let Some(sel) = self.selected {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let size = tree.size(sel, self.mode);
+                    let share = pct(size, tree.size(self.zoom, self.mode));
+                    ui.label(format!(
+                        "{}  ·  {}  ·  {share}",
+                        tree.path(sel).display(),
+                        format::size(size)
+                    ));
+                });
+            }
+        });
+    }
+
+    fn welcome(&mut self, ui: &mut egui::Ui) {
+        ui.vertical_centered(|ui| {
+            ui.add_space(ui.available_height() / 3.0);
+            ui.heading("See what's using your disk");
+            ui.add_space(12.0);
+            if ui
+                .button(RichText::new("📂 Open a folder…").size(16.0))
+                .clicked()
+            {
+                self.open_dialog();
+            }
+            if let Some(home) = std::env::home_dir() {
+                ui.add_space(6.0);
+                if ui.link(format!("Scan {}", home.display())).clicked() {
+                    self.start_scan(home);
+                }
+            }
+        });
+    }
+
+    fn tooltip(ui: &mut egui::Ui, tree: &Tree, id: NodeId, view_root: NodeId, mode: SizeMode) {
+        let n = tree.node(id);
+        ui.label(RichText::new(n.name.to_string_lossy()).strong());
+        ui.label(
+            RichText::new(tree.path(id).display().to_string())
+                .small()
+                .weak(),
+        );
+        let size = n.size.get(mode);
+        ui.label(format!(
+            "{}  ({} bytes)  ·  {} of view",
+            format::size(size),
+            format::count(size),
+            pct(size, tree.size(view_root, mode))
+        ));
+        if n.size.allocated != n.size.apparent && n.kind != Kind::Dir {
+            let (label, other) = match mode {
+                SizeMode::Allocated => ("File length", n.size.apparent),
+                SizeMode::Apparent => ("Size on disk", n.size.allocated),
+            };
+            ui.label(RichText::new(format!("{label}: {}", format::size(other))).weak());
+        }
+        if n.kind == Kind::Dir {
+            ui.label(format!("{} items", format::count(n.descendants)));
+        }
+        if let Some(t) = n.mtime {
+            ui.label(format!("Modified {}", format::datetime(t)));
+        }
+        if n.error {
+            ui.colored_label(
+                ui.visuals().warn_fg_color,
+                "Some contents could not be read",
+            );
+        }
+    }
+
+    fn context_menu(&mut self, ui: &mut egui::Ui, tree: &Tree) {
+        let target = self.menu_target;
+        let is_dir = target.is_some_and(|t| tree.node(t).kind == Kind::Dir);
+        if ui
+            .add_enabled(is_dir, egui::Button::new("Zoom in"))
+            .clicked()
+        {
+            if let Some(t) = target {
+                self.zoom_to(t);
+            }
+            ui.close();
+        }
+        if ui
+            .add_enabled(self.zoom != ROOT, egui::Button::new("Zoom out"))
+            .clicked()
+        {
+            self.zoom_out(tree);
+            ui.close();
+        }
+        if ui
+            .add_enabled(self.zoom != ROOT, egui::Button::new("Zoom to top"))
+            .clicked()
+        {
+            self.zoom_to(ROOT);
+            ui.close();
+        }
+        ui.separator();
+        if ui
+            .add_enabled(target.is_some(), egui::Button::new("Copy path"))
+            .clicked()
+        {
+            if let Some(t) = target {
+                ui.ctx().copy_text(tree.path(t).display().to_string());
+            }
+            ui.close();
+        }
+    }
+
+    fn update_title(&mut self, ctx: &egui::Context, tree: Option<&Tree>) {
+        let title = match tree {
+            Some(t) => format!("{} — smr", t.path(self.zoom).display()),
+            None => "smr".to_owned(),
+        };
+        if title != self.title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.title = title;
+        }
+    }
+
+    /// After a rescan, return to the folder that was open once it has been found.
+    fn resolve_pending_zoom(&mut self, tree: &Tree) {
+        if let Some(rel) = &self.pending_zoom
+            && let Some(id) = smr_core::scan::find(tree, rel)
+        {
+            self.zoom = id;
+            self.pending_zoom = None;
+        }
+    }
+}
+
+fn pct(part: u64, whole: u64) -> String {
+    if whole == 0 {
+        return "–".to_owned();
+    }
+    format!("{:.1}%", part as f64 * 100.0 / whole as f64)
+}
+
+impl eframe::App for SmrApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.handle_keys(&ctx);
+
+        // Hold one read lock for the whole frame. The scanner takes the write
+        // lock briefly between batches, so this never stalls it for long.
+        let tree_arc = self.tree.clone();
+        let guard = tree_arc
+            .as_ref()
+            .map(|t| t.read().expect("tree lock poisoned"));
+        let tree = guard.as_deref();
+
+        if let Some(t) = tree {
+            self.resolve_pending_zoom(t);
+        }
+
+        egui::Panel::top("toolbar").show(ui, |ui| {
+            ui.add_space(2.0);
+            self.toolbar(ui);
+            if let Some(t) = tree {
+                self.breadcrumb(ui, t);
+            }
+            ui.add_space(2.0);
+        });
+
+        egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui, tree));
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ui, |ui| {
+                let Some(t) = tree else {
+                    self.welcome(ui);
+                    return;
+                };
+                self.ensure_layout(t, ui);
+                let it = treemap::show(ui, t, &self.layout, self.selected, self.mode);
+                let resp = &it.response;
+
+                if resp.clicked() {
+                    self.selected = it.hovered;
+                }
+                if resp.double_clicked()
+                    && let Some(h) = it.hovered
+                    && t.node(h).kind == Kind::Dir
+                {
+                    self.zoom_to(h);
+                }
+                if resp.secondary_clicked() {
+                    self.menu_target = it.hovered;
+                    self.selected = it.hovered;
+                }
+                if let Some(h) = it.hovered
+                    && !resp.context_menu_opened()
+                {
+                    let (zoom, mode) = (self.zoom, self.mode);
+                    resp.clone()
+                        .on_hover_ui_at_pointer(|ui| Self::tooltip(ui, t, h, zoom, mode));
+                }
+                resp.context_menu(|ui| self.context_menu(ui, t));
+                if it.hovered.is_some() {
+                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+            });
+
+        self.update_title(&ctx, tree);
+        drop(guard);
+
+        if self.scanning() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+        let done = self.tree.is_some() && !self.scanning();
+        if let Some(a) = &mut self.autoshot {
+            a.tick(&ctx, done);
+        }
+    }
+}

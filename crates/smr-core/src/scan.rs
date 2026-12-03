@@ -27,11 +27,13 @@ use std::time::SystemTime;
 
 use crate::tree::{Kind, NodeId, ROOT, Sizes, Tree};
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct ScanOptions {
     pub one_filesystem: bool,
     /// Worker threads; 0 means one per CPU.
     pub threads: usize,
+    /// Directories below the root that are recorded but never entered.
+    pub exclude: Vec<PathBuf>,
 }
 
 impl Default for ScanOptions {
@@ -39,7 +41,22 @@ impl Default for ScanOptions {
         ScanOptions {
             one_filesystem: true,
             threads: 0,
+            exclude: default_excludes(),
         }
+    }
+}
+
+/// Paths that would make a scan count the same data twice.
+///
+/// On macOS, `/System/Volumes/Data` holds the data volume that `/Users`,
+/// `/Applications` and others are firmlinked into. It reports the same
+/// device as `/`, so the one-filesystem rule doesn't stop a scan of `/` from
+/// entering it and counting every user file twice.
+pub fn default_excludes() -> Vec<PathBuf> {
+    if cfg!(target_os = "macos") {
+        vec![PathBuf::from("/System/Volumes/Data")]
+    } else {
+        Vec::new()
     }
 }
 
@@ -51,6 +68,8 @@ pub struct Progress {
     pub errors: AtomicU64,
     /// Directories not entered because they are on another filesystem.
     pub other_fs: AtomicU64,
+    /// Directories not entered because they are on the exclude list.
+    pub excluded: AtomicU64,
     pub done: AtomicBool,
     pub cancelled: AtomicBool,
 }
@@ -92,7 +111,7 @@ impl Scan {
             std::thread::Builder::new()
                 .name("smr-scan-coord".into())
                 .spawn(move || {
-                    coordinate(pool, root, dev_of(&meta), opts, &tree, &progress, &cancel)
+                    coordinate(pool, root, dev_of(&meta), &opts, &tree, &progress, &cancel)
                 })?
         };
 
@@ -157,11 +176,12 @@ fn coordinate(
     pool: rayon::ThreadPool,
     root: PathBuf,
     root_dev: Option<u64>,
-    opts: ScanOptions,
+    opts: &ScanOptions,
     tree: &RwLock<Tree>,
     progress: &Progress,
     cancel: &Arc<AtomicBool>,
 ) {
+    let one_fs = opts.one_filesystem;
     let (tx, rx) = mpsc::channel::<DirResult>();
     let spawn = |dir: NodeId, path: PathBuf| {
         let tx = tx.clone();
@@ -175,7 +195,7 @@ fn coordinate(
                     error: false,
                 }
             } else {
-                list_dir(dir, path, root_dev, opts)
+                list_dir(dir, path, root_dev, one_fs)
             };
             // The receiver only goes away once nothing is outstanding.
             let _ = tx.send(res);
@@ -212,11 +232,14 @@ fn coordinate(
                 let id = t.add(res.dir, e.name, e.kind, size, e.mtime);
                 if is_dir {
                     progress.dirs.fetch_add(1, Ordering::Relaxed);
+                    let child = res.path.join(name);
                     if e.other_fs {
                         progress.other_fs.fetch_add(1, Ordering::Relaxed);
+                    } else if opts.exclude.contains(&child) {
+                        progress.excluded.fetch_add(1, Ordering::Relaxed);
                     } else if !stop {
                         outstanding += 1;
-                        spawn(id, res.path.join(name));
+                        spawn(id, child);
                     }
                 } else {
                     progress.files.fetch_add(1, Ordering::Relaxed);
@@ -230,7 +253,7 @@ fn coordinate(
     progress.done.store(true, Ordering::Release);
 }
 
-fn list_dir(dir: NodeId, path: PathBuf, root_dev: Option<u64>, opts: ScanOptions) -> DirResult {
+fn list_dir(dir: NodeId, path: PathBuf, root_dev: Option<u64>, one_fs: bool) -> DirResult {
     let mut entries = Vec::new();
     let mut error = false;
     match fs::read_dir(&path) {
@@ -249,7 +272,7 @@ fn list_dir(dir: NodeId, path: PathBuf, root_dev: Option<u64>, opts: ScanOptions
                         continue;
                     }
                 };
-                entries.push(make_entry(de.file_name(), &meta, root_dev, opts));
+                entries.push(make_entry(de.file_name(), &meta, root_dev, one_fs));
             }
         }
     }
@@ -261,7 +284,7 @@ fn list_dir(dir: NodeId, path: PathBuf, root_dev: Option<u64>, opts: ScanOptions
     }
 }
 
-fn make_entry(name: OsString, meta: &Metadata, root_dev: Option<u64>, opts: ScanOptions) -> Entry {
+fn make_entry(name: OsString, meta: &Metadata, root_dev: Option<u64>, one_fs: bool) -> Entry {
     let ft = meta.file_type();
     let kind = if ft.is_dir() {
         Kind::Dir
@@ -278,7 +301,7 @@ fn make_entry(name: OsString, meta: &Metadata, root_dev: Option<u64>, opts: Scan
         sizes_of(meta)
     };
     let other_fs = kind == Kind::Dir
-        && opts.one_filesystem
+        && one_fs
         && matches!((root_dev, dev_of(meta)), (Some(r), Some(d)) if r != d);
     Entry {
         name,
@@ -380,6 +403,27 @@ mod tests {
         assert_eq!(t.node(ROOT).descendants, 6);
         #[cfg(unix)]
         assert!(t.size(big, SizeMode::Allocated) >= 200_000);
+    }
+
+    #[test]
+    fn excluded_dirs_are_recorded_but_not_entered() {
+        let d = tempfile::tempdir().unwrap();
+        fs::create_dir_all(d.path().join("keep")).unwrap();
+        fs::create_dir_all(d.path().join("skip/deep")).unwrap();
+        write(&d.path().join("keep/f"), 100);
+        write(&d.path().join("skip/deep/f"), 100);
+        let opts = ScanOptions {
+            exclude: vec![d.path().join("skip")],
+            ..Default::default()
+        };
+        let scan = Scan::start(d.path(), opts).unwrap();
+        let progress = Arc::clone(&scan.progress);
+        let t = scan.wait();
+        let t = t.read().unwrap();
+        let skip = find(&t, Path::new("skip")).unwrap();
+        assert_eq!(t.children(skip).count(), 0);
+        assert_eq!(t.size(ROOT, SizeMode::Apparent), 100);
+        assert_eq!(progress.excluded.load(Ordering::Relaxed), 1);
     }
 
     #[test]

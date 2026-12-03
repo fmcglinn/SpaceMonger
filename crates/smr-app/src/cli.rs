@@ -57,7 +57,7 @@ fn dump(a: DumpArgs) -> ExitCode {
         one_filesystem: a.one_fs,
         ..Default::default()
     };
-    let scan = match Scan::start(&a.path, opts) {
+    let scan = match Scan::start(&a.path, opts.clone()) {
         Ok(s) => s,
         Err(e) => {
             eprintln!("smr: {}: {e}", a.path.display());
@@ -71,13 +71,14 @@ fn dump(a: DumpArgs) -> ExitCode {
 
     let root = t.node(smr_core::ROOT);
     println!(
-        "{}  {}  ({} files, {} dirs, {} unreadable, {} other-fs skipped)  scanned in {:.2?}",
+        "{}  {}  ({} files, {} dirs, {} unreadable, {} other-fs skipped, {} excluded)  scanned in {:.2?}",
         a.path.display(),
         format::size(root.size.get(a.mode)),
         format::count(progress.files.load(Ordering::Relaxed)),
         format::count(progress.dirs.load(Ordering::Relaxed)),
         format::count(progress.errors.load(Ordering::Relaxed)),
         format::count(progress.other_fs.load(Ordering::Relaxed)),
+        format::count(progress.excluded.load(Ordering::Relaxed)),
         elapsed,
     );
     println!("total bytes: {}", root.size.get(a.mode));

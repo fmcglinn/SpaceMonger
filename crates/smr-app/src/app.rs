@@ -3,17 +3,47 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui::{self, Key, Modifiers, RichText};
 use smr_core::{
-    Category, Kind, Layout, LayoutParams, NodeId, ROOT, Rect, Scan, ScanOptions, SizeMode, Tree,
-    format, layout,
+    Age, Category, Filter, Kind, Layout, LayoutParams, Matches, NodeId, ROOT, Rect, Scan,
+    ScanOptions, SizeMode, Tree, format, layout,
 };
 
 use crate::autoshot::Autoshot;
 use crate::palette;
 use crate::treemap::{self, ColourMode, Style};
+
+const MB: u64 = 1024 * 1024;
+const SIZE_CHOICES: [(&str, Option<u64>); 5] = [
+    ("Any size", None),
+    ("≥ 1 MB", Some(MB)),
+    ("≥ 10 MB", Some(10 * MB)),
+    ("≥ 100 MB", Some(100 * MB)),
+    ("≥ 1 GB", Some(1024 * MB)),
+];
+const DAY: u64 = 86_400;
+const AGE_CHOICES: [(&str, Option<Age>); 5] = [
+    ("Any age", None),
+    (
+        "Changed in last 7 days",
+        Some(Age::NewerThan(Duration::from_secs(7 * DAY))),
+    ),
+    (
+        "Changed in last 30 days",
+        Some(Age::NewerThan(Duration::from_secs(30 * DAY))),
+    ),
+    (
+        "Older than 1 year",
+        Some(Age::OlderThan(Duration::from_secs(365 * DAY))),
+    ),
+    (
+        "Older than 3 years",
+        Some(Age::OlderThan(Duration::from_secs(3 * 365 * DAY))),
+    ),
+];
+const FILTER_ID: &str = "filter_text";
 
 /// While a scan runs, re-lay out at most this often.
 const LIVE_RELAYOUT: Duration = Duration::from_millis(250);
@@ -49,6 +79,17 @@ pub struct SmrApp {
     /// Bytes per file category in the current view, refreshed with the layout.
     legend: [u64; Category::ALL.len()],
 
+    filter_text: String,
+    filter_size: usize,
+    filter_age: usize,
+    filter_error: Option<String>,
+    filter: Filter,
+    /// Bumped whenever the filter settings change.
+    filter_version: u64,
+    matches: Option<Matches>,
+    matches_key: Option<(u64, SizeMode, u64)>,
+    matches_at: Instant,
+
     layout: Layout,
     layout_key: Option<LayoutKey>,
     layout_at: Instant,
@@ -75,6 +116,15 @@ impl SmrApp {
             density: 0,
             colour: ColourMode::Depth,
             legend: [0; Category::ALL.len()],
+            filter_text: String::new(),
+            filter_size: 0,
+            filter_age: 0,
+            filter_error: None,
+            filter: Filter::default(),
+            filter_version: 0,
+            matches: None,
+            matches_key: None,
+            matches_at: Instant::now(),
             layout: Layout::default(),
             layout_key: None,
             layout_at: Instant::now(),
@@ -86,6 +136,10 @@ impl SmrApp {
             app.start_scan(p);
             // Debug aid alongside SMR_SCREENSHOT: open zoomed into this subfolder.
             app.pending_zoom = std::env::var_os("SMR_ZOOM").map(PathBuf::from);
+            if let Ok(f) = std::env::var("SMR_FILTER") {
+                app.filter_text = f;
+                app.apply_filter_settings();
+            }
             if std::env::var("SMR_COLOUR").is_ok_and(|v| v == "type") {
                 app.colour = ColourMode::FileType;
             }
@@ -217,6 +271,9 @@ impl SmrApp {
         if open {
             self.open_dialog();
         }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F)) {
+            ctx.memory_mut(|m| m.request_focus(egui::Id::unique(FILTER_ID)));
+        }
         if rescan {
             self.rescan();
         }
@@ -309,6 +366,80 @@ impl SmrApp {
             ui.label("Density");
             ui.add(egui::Slider::new(&mut self.density, -3..=3).show_value(false));
         });
+    }
+
+    fn filter_bar(&mut self, ui: &mut egui::Ui) {
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            ui.label("🔍");
+            let edit = egui::TextEdit::singleline(&mut self.filter_text)
+                .id(egui::Id::unique(FILTER_ID))
+                .hint_text("Filter: name or *.mp4  (⌘F / Ctrl+F)")
+                .desired_width(260.0);
+            changed |= ui.add(edit).changed();
+            egui::ComboBox::from_id_salt("filter_size")
+                .selected_text(SIZE_CHOICES[self.filter_size].0)
+                .show_ui(ui, |ui| {
+                    for (i, (label, _)) in SIZE_CHOICES.iter().enumerate() {
+                        changed |= ui
+                            .selectable_value(&mut self.filter_size, i, *label)
+                            .changed();
+                    }
+                });
+            egui::ComboBox::from_id_salt("filter_age")
+                .selected_text(AGE_CHOICES[self.filter_age].0)
+                .show_ui(ui, |ui| {
+                    for (i, (label, _)) in AGE_CHOICES.iter().enumerate() {
+                        changed |= ui
+                            .selectable_value(&mut self.filter_age, i, *label)
+                            .changed();
+                    }
+                });
+            if self.filter.is_active() && ui.button("× Clear").clicked() {
+                self.filter_text.clear();
+                self.filter_size = 0;
+                self.filter_age = 0;
+                changed = true;
+            }
+            if let Some(err) = &self.filter_error {
+                ui.colored_label(ui.visuals().error_fg_color, err);
+            } else if let Some(m) = self.matches.as_ref().filter(|_| self.filter.is_active()) {
+                ui.label(format!(
+                    "{} matching files, {}",
+                    format::count(m.files),
+                    format::size(m.bytes)
+                ));
+            }
+        });
+        if changed {
+            self.apply_filter_settings();
+        }
+    }
+
+    fn apply_filter_settings(&mut self) {
+        self.filter_error = self.filter.set_name(&self.filter_text).err();
+        self.filter.min_size = SIZE_CHOICES[self.filter_size].1;
+        self.filter.age = AGE_CHOICES[self.filter_age].1;
+        self.filter_version += 1;
+    }
+
+    /// Re-evaluate the filter when it or the tree changed (throttled while scanning).
+    fn ensure_matches(&mut self, tree: &Tree) {
+        if !self.filter.is_active() || self.filter_error.is_some() {
+            self.matches = None;
+            self.matches_key = None;
+            return;
+        }
+        let key = (tree.generation(), self.mode, self.filter_version);
+        if let Some(old) = self.matches_key {
+            let only_data = old.1 == key.1 && old.2 == key.2;
+            if old == key || (only_data && self.matches_at.elapsed() < LIVE_RELAYOUT) {
+                return;
+            }
+        }
+        self.matches = Some(self.filter.apply(tree, self.mode, SystemTime::now()));
+        self.matches_key = Some(key);
+        self.matches_at = Instant::now();
     }
 
     /// Swatch, name and share of the view for each file category present.
@@ -571,6 +702,9 @@ impl eframe::App for SmrApp {
         egui::Panel::top("toolbar").show(ui, |ui| {
             ui.add_space(2.0);
             self.toolbar(ui);
+            if tree.is_some() {
+                self.filter_bar(ui);
+            }
             if let Some(t) = tree {
                 self.breadcrumb(ui, t);
                 if self.colour == ColourMode::FileType {
@@ -590,12 +724,13 @@ impl eframe::App for SmrApp {
                     return;
                 };
                 self.ensure_layout(t, ui);
+                self.ensure_matches(t);
                 let style = Style {
                     selected: self.selected,
                     mode: self.mode,
                     colour: self.colour,
                     depth_base: t.depth(self.zoom) as u16,
-                    matches: None,
+                    matches: self.matches.as_ref().map(|m| m.flags.as_slice()),
                 };
                 let it = treemap::show(ui, t, &self.layout, &style);
                 let resp = &it.response;

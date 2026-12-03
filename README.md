@@ -14,6 +14,53 @@ layout (a greedy split into two balanced lists, folder frames with a header
 strip, depth-cycled colours) is ported from that source. The scanner, UI and
 everything else are new.
 
+## Use
+
+```sh
+smr                  # open the viewer
+smr ~/Downloads      # open and scan a folder
+smr --dump / --top 20 [--apparent] [--cross-fs]   # print the largest files
+```
+
+- **Open** lists your drives with free space, the last folder, or a folder
+  picker.
+- **Zoom:** double-click a folder (or select it and press Enter) to zoom in.
+  Backspace or Alt+Up zooms out, Home goes to the top, and the breadcrumb
+  jumps to any level.
+- **Files:** double-click a file to open it. The right-click menu has Open,
+  Show in Finder/Explorer, Move to Trash… and Copy path. Cmd+Delete or
+  Delete moves the selection to the Trash after you confirm. Nothing is
+  ever deleted permanently.
+- **Filter** (Cmd/Ctrl+F): a name (plain text or a glob like `*.mp4`), a
+  minimum size and an age. Files that don't match are dimmed.
+- **Colour** by depth (as in the original) or by file type, with a legend.
+- **Size** on disk (allocated) or file length.
+- **Density** sets the smallest box that gets a label.
+
+The view fills in while the scan runs. Esc stops a scan, F5 or Cmd+R
+rescans.
+
+### What gets counted
+
+- Symlinks are recorded but not followed.
+- Other filesystems are not entered.
+- Hard-linked files count once.
+- Unreadable folders are flagged in the status bar, and their contents are
+  missing from the totals.
+- On macOS, `/System/Volumes/Data` is skipped when scanning `/`. It reports
+  the same device as `/`, and everything in it is already reachable through
+  the firmlinks (`/Users`, `/Applications`, …), so it would otherwise be
+  counted twice.
+
+### Debug aids
+
+`SMR_SCREENSHOT=out.bmp smr <path>` saves the window once the scan finishes,
+then quits. These variables also apply:
+
+- `SMR_ZOOM=<relative path>` opens zoomed into that folder.
+- `SMR_FILTER=<pattern>` starts with that filter.
+- `SMR_COLOUR=type` starts in file-type colours.
+
 ## Layout
 
 ```

@@ -75,6 +75,11 @@ cargo build --release
 cargo test --workspace
 ```
 
+On macOS, `scripts/bundle-macos.sh` wraps the binary in
+`target/release/SpaceMonger.app`. Without a bundle, macOS names the app after
+its executable, so the Dock and app switcher show "spacemonger". The command
+line stays `spacemonger` either way.
+
 ## Licence
 
 MIT. See [LICENSE](LICENSE), which keeps the original SpaceMonger notice for the

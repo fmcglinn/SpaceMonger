@@ -6,6 +6,7 @@ pub mod format;
 pub mod layout;
 pub mod scan;
 pub mod tree;
+pub mod volumes;
 
 pub use category::Category;
 pub use filter::{Age, Filter, Matches};

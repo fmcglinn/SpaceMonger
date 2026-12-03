@@ -11,6 +11,8 @@ use smr_core::{
     ScanOptions, SizeMode, Tree, format, layout,
 };
 
+use smr_core::volumes::{self, Space};
+
 use crate::actions;
 use crate::autoshot::Autoshot;
 use crate::palette;
@@ -105,6 +107,10 @@ pub struct SmrApp {
     layout_at: Instant,
 
     error: Option<String>,
+    /// Space on the volume being scanned, read when a scan starts or a trash finishes.
+    volume_space: Option<Space>,
+    /// Last folder scanned, from saved settings.
+    last_path: Option<PathBuf>,
     /// Short-lived message in the status bar: text, is-error, when shown.
     notice: Option<(String, bool, Instant)>,
     /// Waiting for the user to confirm moving this node to the trash.
@@ -117,7 +123,6 @@ pub struct SmrApp {
 
 impl SmrApp {
     pub fn new(cc: &eframe::CreationContext<'_>, path: Option<PathBuf>) -> Self {
-        let _ = cc;
         let mut app = SmrApp {
             root_path: None,
             scan: None,
@@ -145,12 +150,17 @@ impl SmrApp {
             layout_key: None,
             layout_at: Instant::now(),
             error: None,
+            volume_space: None,
+            last_path: None,
             notice: None,
             confirm_trash: None,
             trash_job: None,
             title: String::new(),
             autoshot: Autoshot::from_env(),
         };
+        if let Some(st) = cc.storage {
+            app.load_settings(st);
+        }
         if let Some(p) = path {
             app.start_scan(p);
             // Debug aid alongside SMR_SCREENSHOT: open zoomed into this subfolder.
@@ -172,6 +182,8 @@ impl SmrApp {
             Ok(scan) => {
                 self.tree = Some(Arc::clone(&scan.tree));
                 self.scan = Some(scan);
+                self.volume_space = volumes::space(&path);
+                self.last_path = Some(path.clone());
                 self.root_path = Some(path);
                 self.started = Instant::now();
                 self.finished_in = None;
@@ -330,13 +342,9 @@ impl SmrApp {
 
     fn toolbar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            if ui
-                .button("📂 Open…")
-                .on_hover_text("Open a folder (⌘O / Ctrl+O)")
-                .clicked()
-            {
-                self.open_dialog();
-            }
+            ui.menu_button("📂 Open", |ui| self.open_menu(ui))
+                .response
+                .on_hover_text("Open a folder or drive (⌘O / Ctrl+O chooses a folder)");
             let has_tree = self.tree.is_some();
             if self.scanning() {
                 if ui
@@ -392,6 +400,63 @@ impl SmrApp {
             ui.label("Density");
             ui.add(egui::Slider::new(&mut self.density, -3..=3).show_value(false));
         });
+    }
+
+    fn load_settings(&mut self, st: &dyn eframe::Storage) {
+        let get = |k: &str| st.get_string(k);
+        if let Some(v) = get("size_mode") {
+            self.mode = if v == "apparent" {
+                SizeMode::Apparent
+            } else {
+                SizeMode::Allocated
+            };
+        }
+        if let Some(v) = get("colour") {
+            self.colour = if v == "type" {
+                ColourMode::FileType
+            } else {
+                ColourMode::Depth
+            };
+        }
+        if let Some(d) = get("density").and_then(|v| v.parse::<i32>().ok()) {
+            self.density = d.clamp(-3, 3);
+        }
+        self.last_path = get("last_path").map(PathBuf::from);
+    }
+
+    /// Menu of volumes, with used and free space, plus the last folder.
+    fn open_menu(&mut self, ui: &mut egui::Ui) {
+        if ui.button("Choose folder…").clicked() {
+            ui.close();
+            self.open_dialog();
+        }
+        if let Some(last) = self.last_path.clone()
+            && self.root_path.as_ref() != Some(&last)
+            && ui.button(format!("Last: {}", last.display())).clicked()
+        {
+            ui.close();
+            self.start_scan(last);
+        }
+        ui.separator();
+        for v in volumes::list() {
+            let label = match v.space {
+                Some(sp) => format!(
+                    "{}   {} free of {}",
+                    v.name,
+                    format::size(sp.available),
+                    format::size(sp.total)
+                ),
+                None => v.name.clone(),
+            };
+            if ui
+                .button(label)
+                .on_hover_text(v.path.display().to_string())
+                .clicked()
+            {
+                ui.close();
+                self.start_scan(v.path);
+            }
+        }
     }
 
     fn notify(&mut self, text: String, is_error: bool) {
@@ -513,6 +578,9 @@ impl SmrApp {
                         self.selected = None;
                     }
                     t.remove(job.node);
+                }
+                if let Some(root) = &self.root_path {
+                    self.volume_space = volumes::space(root);
                 }
                 self.notify(
                     format!(
@@ -713,6 +781,13 @@ impl SmrApp {
                 }
                 ui.label(s);
             }
+            if let Some(sp) = self.volume_space {
+                ui.label(format!(
+                    "·  disk: {} free of {}",
+                    format::size(sp.available),
+                    format::size(sp.total)
+                ));
+            }
             if errors > 0 {
                 ui.label(
                     RichText::new(format!("·  {} unreadable", format::count(errors)))
@@ -751,6 +826,33 @@ impl SmrApp {
                 ui.add_space(6.0);
                 if ui.link(format!("Scan {}", home.display())).clicked() {
                     self.start_scan(home);
+                }
+            }
+            if let Some(last) = self.last_path.clone() {
+                ui.add_space(4.0);
+                if ui.link(format!("Scan {} again", last.display())).clicked() {
+                    self.start_scan(last);
+                }
+            }
+            ui.add_space(18.0);
+            ui.label(RichText::new("Drives").strong());
+            for v in volumes::list() {
+                ui.add_space(4.0);
+                let Some(sp) = v.space else { continue };
+                let used = sp.used() as f32 / sp.total.max(1) as f32;
+                let text = format!(
+                    "{}  ·  {} free of {}",
+                    v.name,
+                    format::size(sp.available),
+                    format::size(sp.total)
+                );
+                let clicked = ui
+                    .add(egui::ProgressBar::new(used).text(text).desired_width(360.0))
+                    .on_hover_text(format!("Scan {}", v.path.display()))
+                    .interact(egui::Sense::click())
+                    .clicked();
+                if clicked {
+                    self.start_scan(v.path);
                 }
             }
         });
@@ -891,6 +993,23 @@ fn pct(part: u64, whole: u64) -> String {
 }
 
 impl eframe::App for SmrApp {
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        let mode = match self.mode {
+            SizeMode::Allocated => "allocated",
+            SizeMode::Apparent => "apparent",
+        };
+        let colour = match self.colour {
+            ColourMode::Depth => "depth",
+            ColourMode::FileType => "type",
+        };
+        storage.set_string("size_mode", mode.to_owned());
+        storage.set_string("colour", colour.to_owned());
+        storage.set_string("density", self.density.to_string());
+        if let Some(p) = &self.last_path {
+            storage.set_string("last_path", p.display().to_string());
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll_trash();
@@ -987,7 +1106,7 @@ impl eframe::App for SmrApp {
         if self.scanning() {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
-        let done = self.tree.is_some() && !self.scanning();
+        let done = !self.scanning();
         if let Some(a) = &mut self.autoshot {
             a.tick(&ctx, done);
         }

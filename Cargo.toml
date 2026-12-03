@@ -10,7 +10,7 @@ publish = false
 
 [workspace.dependencies]
 smr-core = { path = "crates/smr-core" }
-eframe = "0.37.0"
+eframe = { version = "0.37.0", features = ["persistence"] }
 rayon = "1.12.0"
 trash = "5.4.0"
 rfd = "0.18.0"

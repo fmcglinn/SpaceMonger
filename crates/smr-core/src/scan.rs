@@ -181,7 +181,11 @@ fn coordinate(
     progress: &Progress,
     cancel: &Arc<AtomicBool>,
 ) {
-    let one_fs = opts.one_filesystem;
+    let ctx = Ctx {
+        root_dev,
+        one_fs: opts.one_filesystem,
+        cluster: crate::volumes::cluster_size(&root).unwrap_or(0),
+    };
     let (tx, rx) = mpsc::channel::<DirResult>();
     let spawn = |dir: NodeId, path: PathBuf| {
         let tx = tx.clone();
@@ -195,7 +199,7 @@ fn coordinate(
                     error: false,
                 }
             } else {
-                list_dir(dir, path, root_dev, one_fs)
+                list_dir(dir, path, ctx)
             };
             // The receiver only goes away once nothing is outstanding.
             let _ = tx.send(res);
@@ -253,7 +257,17 @@ fn coordinate(
     progress.done.store(true, Ordering::Release);
 }
 
-fn list_dir(dir: NodeId, path: PathBuf, root_dev: Option<u64>, one_fs: bool) -> DirResult {
+/// Per-scan facts every worker needs.
+#[derive(Debug, Clone, Copy)]
+struct Ctx {
+    root_dev: Option<u64>,
+    one_fs: bool,
+    /// Volume allocation unit; 0 if unknown. Only used on Windows.
+    #[cfg_attr(unix, allow(dead_code))]
+    cluster: u64,
+}
+
+fn list_dir(dir: NodeId, path: PathBuf, ctx: Ctx) -> DirResult {
     let mut entries = Vec::new();
     let mut error = false;
     match fs::read_dir(&path) {
@@ -272,7 +286,7 @@ fn list_dir(dir: NodeId, path: PathBuf, root_dev: Option<u64>, one_fs: bool) -> 
                         continue;
                     }
                 };
-                entries.push(make_entry(de.file_name(), &meta, root_dev, one_fs));
+                entries.push(make_entry(de.file_name(), &meta, ctx, || de.path()));
             }
         }
     }
@@ -284,7 +298,7 @@ fn list_dir(dir: NodeId, path: PathBuf, root_dev: Option<u64>, one_fs: bool) -> 
     }
 }
 
-fn make_entry(name: OsString, meta: &Metadata, root_dev: Option<u64>, one_fs: bool) -> Entry {
+fn make_entry(name: OsString, meta: &Metadata, ctx: Ctx, path: impl FnOnce() -> PathBuf) -> Entry {
     let ft = meta.file_type();
     let kind = if ft.is_dir() {
         Kind::Dir
@@ -298,11 +312,11 @@ fn make_entry(name: OsString, meta: &Metadata, root_dev: Option<u64>, one_fs: bo
         // the sum of what's inside, as in the original.
         Sizes::default()
     } else {
-        sizes_of(meta)
+        sizes_of(meta, ctx, path)
     };
     let other_fs = kind == Kind::Dir
-        && one_fs
-        && matches!((root_dev, dev_of(meta)), (Some(r), Some(d)) if r != d);
+        && ctx.one_fs
+        && matches!((ctx.root_dev, dev_of(meta)), (Some(r), Some(d)) if r != d);
     Entry {
         name,
         kind,
@@ -318,7 +332,7 @@ fn make_entry(name: OsString, meta: &Metadata, root_dev: Option<u64>, one_fs: bo
 }
 
 #[cfg(unix)]
-fn sizes_of(meta: &Metadata) -> Sizes {
+fn sizes_of(meta: &Metadata, _ctx: Ctx, _path: impl FnOnce() -> PathBuf) -> Sizes {
     use std::os::unix::fs::MetadataExt;
     Sizes {
         allocated: meta.blocks() * 512,
@@ -326,9 +340,42 @@ fn sizes_of(meta: &Metadata) -> Sizes {
     }
 }
 
-// TODO(windows): use GetCompressedFileSizeW for the allocated size.
-#[cfg(not(unix))]
-fn sizes_of(meta: &Metadata) -> Sizes {
+/// Windows has no block count in its metadata. Round the length up to the
+/// cluster size; for compressed or sparse files ask for the real on-disk size.
+/// (Very small NTFS files can live inside the MFT and take no cluster; they
+/// are still counted as one, as the original did.)
+#[cfg(windows)]
+fn sizes_of(meta: &Metadata, ctx: Ctx, path: impl FnOnce() -> PathBuf) -> Sizes {
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_SPARSE_FILE, GetCompressedFileSizeW,
+        INVALID_FILE_SIZE,
+    };
+    let len = meta.len();
+    let round = |n: u64| match ctx.cluster {
+        0 => n,
+        c => n.div_ceil(c) * c,
+    };
+    let mut allocated = round(len);
+    if meta.file_attributes() & (FILE_ATTRIBUTE_COMPRESSED | FILE_ATTRIBUTE_SPARSE_FILE) != 0 {
+        let w = crate::volumes::wide(&path());
+        let mut high = 0u32;
+        // SAFETY: `w` is NUL-terminated and `high` is a valid out pointer.
+        let low = unsafe { GetCompressedFileSizeW(w.as_ptr(), &mut high) };
+        // INVALID_FILE_SIZE is also a valid low word; with a zero high word
+        // it is ambiguous, so keep the rounded length then.
+        if !(low == INVALID_FILE_SIZE && high == 0) {
+            allocated = round(((high as u64) << 32) | low as u64);
+        }
+    }
+    Sizes {
+        allocated,
+        apparent: len,
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn sizes_of(meta: &Metadata, _ctx: Ctx, _path: impl FnOnce() -> PathBuf) -> Sizes {
     Sizes {
         allocated: meta.len(),
         apparent: meta.len(),

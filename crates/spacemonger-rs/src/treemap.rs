@@ -6,7 +6,7 @@
 //! underneath when the box is big enough.
 
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Vec2};
-use smr_core::{Category, Kind, Layout, NodeId, SizeMode, Tree, format};
+use spacemonger_core::{Category, Kind, Layout, NodeId, SizeMode, Tree, format};
 
 use crate::palette;
 

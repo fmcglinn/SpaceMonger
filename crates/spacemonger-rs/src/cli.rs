@@ -3,11 +3,11 @@ use std::process::ExitCode;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
-use smr_core::{Kind, Scan, ScanOptions, SizeMode, format};
+use spacemonger_core::{Kind, Scan, ScanOptions, SizeMode, format};
 
 pub const USAGE: &str = "\
-usage: smr [<path>]            open the viewer, optionally scanning <path>
-       smr --dump <path> [--top N] [--apparent] [--cross-fs]
+usage: spacemonger-rs [<path>] open the viewer, optionally scanning <path>
+       spacemonger-rs --dump <path> [--top N] [--apparent] [--cross-fs]
 
   --dump <path>  scan <path> and print the largest entries
   --top N        how many entries to print (default 20)
@@ -60,7 +60,7 @@ fn dump(a: DumpArgs) -> ExitCode {
     let scan = match Scan::start(&a.path, opts.clone()) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("smr: {}: {e}", a.path.display());
+            eprintln!("spacemonger-rs: {}: {e}", a.path.display());
             return ExitCode::FAILURE;
         }
     };
@@ -69,7 +69,7 @@ fn dump(a: DumpArgs) -> ExitCode {
     let elapsed = start.elapsed();
     let t = tree.read().expect("tree lock poisoned");
 
-    let root = t.node(smr_core::ROOT);
+    let root = t.node(spacemonger_core::ROOT);
     println!(
         "{}  {}  ({} files, {} dirs, {} unreadable, {} other-fs skipped, {} excluded)  scanned in {:.2?}",
         a.path.display(),
@@ -105,7 +105,7 @@ pub fn run(args: &[String]) -> ExitCode {
         Ok(a) => dump(a),
         Err(msg) => {
             if !msg.is_empty() {
-                eprintln!("smr: {msg}");
+                eprintln!("spacemonger-rs: {msg}");
             }
             eprintln!("{USAGE}");
             if msg.is_empty() {

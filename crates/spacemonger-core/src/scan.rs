@@ -100,7 +100,7 @@ impl Scan {
 
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(opts.threads)
-            .thread_name(|i| format!("smr-scan-{i}"))
+            .thread_name(|i| format!("spacemonger-scan-{i}"))
             .build()
             .map_err(io::Error::other)?;
 
@@ -109,7 +109,7 @@ impl Scan {
             let progress = Arc::clone(&progress);
             let cancel = Arc::clone(&cancel);
             std::thread::Builder::new()
-                .name("smr-scan-coord".into())
+                .name("spacemonger-scan-coord".into())
                 .spawn(move || {
                     coordinate(pool, root, dev_of(&meta), &opts, &tree, &progress, &cancel)
                 })?

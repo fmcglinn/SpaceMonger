@@ -88,8 +88,8 @@ fn shades_of(c: Color32) -> Shades {
 }
 
 /// One colour per category, light enough for black text.
-pub fn category_colour(c: smr_core::Category) -> Color32 {
-    use smr_core::Category::*;
+pub fn category_colour(c: spacemonger_core::Category) -> Color32 {
+    use spacemonger_core::Category::*;
     match c {
         Video => rgb(0xFF, 0x80, 0x80),
         Audio => rgb(0xFF, 0xB0, 0x60),
@@ -104,7 +104,7 @@ pub fn category_colour(c: smr_core::Category) -> Color32 {
     }
 }
 
-pub fn by_category(c: smr_core::Category) -> Shades {
+pub fn by_category(c: spacemonger_core::Category) -> Shades {
     shades_of(category_colour(c))
 }
 

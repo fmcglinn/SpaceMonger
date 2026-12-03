@@ -1,4 +1,4 @@
-//! Debug aid: with `SMR_SCREENSHOT=<file.bmp>` set, save the window as a BMP
+//! Debug aid: with `SPACEMONGER_SCREENSHOT=<file.bmp>` set, save the window as a BMP
 //! once the scan has finished, then quit. Used to check rendering without a
 //! person at the screen. BMP needs no image crate.
 
@@ -18,7 +18,7 @@ pub struct Autoshot {
 
 impl Autoshot {
     pub fn from_env() -> Option<Self> {
-        let path = std::env::var_os("SMR_SCREENSHOT")?;
+        let path = std::env::var_os("SPACEMONGER_SCREENSHOT")?;
         Some(Autoshot {
             path: path.into(),
             settled: 0,
@@ -45,7 +45,7 @@ impl Autoshot {
             let ctx2 = ctx.clone();
             ctx.request_screenshot(move |img| {
                 if let Err(e) = write_bmp(&path, &img) {
-                    eprintln!("smr: screenshot {}: {e}", path.display());
+                    eprintln!("spacemonger-rs: screenshot {}: {e}", path.display());
                 }
                 saved.store(true, Ordering::Release);
                 ctx2.request_repaint();

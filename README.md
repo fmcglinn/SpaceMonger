@@ -1,9 +1,10 @@
-# smr
+# SpaceMonger-rs
 
 A cross-platform disk-space viewer. It draws a folder or drive as nested boxes,
 each sized by the space it takes up, so the big things stand out at a glance.
 
-`smr` is a working name.
+The name says what it is: a Rust port of the freeware SpaceMonger 1.4. It is
+not affiliated with Sean Werkema or with the commercial SpaceMonger 2 and 3.
 
 ## Origin
 
@@ -17,9 +18,9 @@ everything else are new.
 ## Use
 
 ```sh
-smr                  # open the viewer
-smr ~/Downloads      # open and scan a folder
-smr --dump / --top 20 [--apparent] [--cross-fs]   # print the largest files
+spacemonger-rs                  # open the viewer
+spacemonger-rs ~/Downloads      # open and scan a folder
+spacemonger-rs --dump / --top 20 [--apparent] [--cross-fs]   # print the largest files
 ```
 
 - **Open** lists your drives with free space, the last folder, or a folder
@@ -54,18 +55,18 @@ rescans.
 
 ### Debug aids
 
-`SMR_SCREENSHOT=out.bmp smr <path>` saves the window once the scan finishes,
+`SPACEMONGER_SCREENSHOT=out.bmp spacemonger-rs <path>` saves the window once the scan finishes,
 then quits. These variables also apply:
 
-- `SMR_ZOOM=<relative path>` opens zoomed into that folder.
-- `SMR_FILTER=<pattern>` starts with that filter.
-- `SMR_COLOUR=type` starts in file-type colours.
+- `SPACEMONGER_ZOOM=<relative path>` opens zoomed into that folder.
+- `SPACEMONGER_FILTER=<pattern>` starts with that filter.
+- `SPACEMONGER_COLOUR=type` starts in file-type colours.
 
 ## Layout
 
 ```
-crates/smr-core/   scanner, tree model, treemap layout (no UI, unit-tested)
-crates/smr-app/    desktop app (egui/eframe), binary `smr`
+crates/spacemonger-core/   scanner, tree model, treemap layout (no UI, unit-tested)
+crates/spacemonger-rs/     desktop app (egui/eframe), binary `spacemonger-rs`
 ```
 
 ## Build

@@ -6,12 +6,12 @@ use std::sync::{Arc, RwLock, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui::{self, Key, Modifiers, RichText};
-use smr_core::{
+use spacemonger_core::{
     Age, Category, Filter, Kind, Layout, LayoutParams, Matches, NodeId, ROOT, Rect, Scan,
     ScanOptions, SizeMode, Tree, format, layout,
 };
 
-use smr_core::volumes::{self, Space};
+use spacemonger_core::volumes::{self, Space};
 
 use crate::actions;
 use crate::autoshot::Autoshot;
@@ -71,7 +71,7 @@ struct TrashJob {
     rx: mpsc::Receiver<Result<(), String>>,
 }
 
-pub struct SmrApp {
+pub struct SpaceMongerApp {
     root_path: Option<PathBuf>,
     scan: Option<Scan>,
     tree: Option<Arc<RwLock<Tree>>>,
@@ -121,9 +121,9 @@ pub struct SmrApp {
     autoshot: Option<Autoshot>,
 }
 
-impl SmrApp {
+impl SpaceMongerApp {
     pub fn new(cc: &eframe::CreationContext<'_>, path: Option<PathBuf>) -> Self {
-        let mut app = SmrApp {
+        let mut app = SpaceMongerApp {
             root_path: None,
             scan: None,
             tree: None,
@@ -163,13 +163,13 @@ impl SmrApp {
         }
         if let Some(p) = path {
             app.start_scan(p);
-            // Debug aid alongside SMR_SCREENSHOT: open zoomed into this subfolder.
-            app.pending_zoom = std::env::var_os("SMR_ZOOM").map(PathBuf::from);
-            if let Ok(f) = std::env::var("SMR_FILTER") {
+            // Debug aid alongside SPACEMONGER_SCREENSHOT: open zoomed into this subfolder.
+            app.pending_zoom = std::env::var_os("SPACEMONGER_ZOOM").map(PathBuf::from);
+            if let Ok(f) = std::env::var("SPACEMONGER_FILTER") {
                 app.filter_text = f;
                 app.apply_filter_settings();
             }
-            if std::env::var("SMR_COLOUR").is_ok_and(|v| v == "type") {
+            if std::env::var("SPACEMONGER_COLOUR").is_ok_and(|v| v == "type") {
                 app.colour = ColourMode::FileType;
             }
         }
@@ -282,7 +282,7 @@ impl SmrApp {
             self.mode,
         );
         self.layout_key = Some(key);
-        self.legend = smr_core::category::totals(tree, self.zoom, self.mode);
+        self.legend = spacemonger_core::category::totals(tree, self.zoom, self.mode);
         self.layout_at = Instant::now();
     }
 
@@ -961,8 +961,8 @@ impl SmrApp {
 
     fn update_title(&mut self, ctx: &egui::Context, tree: Option<&Tree>) {
         let title = match tree {
-            Some(t) => format!("{} — smr", t.path(self.zoom).display()),
-            None => "smr".to_owned(),
+            Some(t) => format!("{} — SpaceMonger-rs", t.path(self.zoom).display()),
+            None => "SpaceMonger-rs".to_owned(),
         };
         if title != self.title {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
@@ -973,7 +973,7 @@ impl SmrApp {
     /// After a rescan, return to the folder that was open once it has been found.
     fn resolve_pending_zoom(&mut self, tree: &Tree) {
         if let Some(rel) = &self.pending_zoom
-            && let Some(id) = smr_core::scan::find(tree, rel)
+            && let Some(id) = spacemonger_core::scan::find(tree, rel)
         {
             self.zoom = id;
             self.pending_zoom = None;
@@ -992,7 +992,7 @@ fn pct(part: u64, whole: u64) -> String {
     format!("{p:.1}%")
 }
 
-impl eframe::App for SmrApp {
+impl eframe::App for SpaceMongerApp {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         let mode = match self.mode {
             SizeMode::Allocated => "allocated",

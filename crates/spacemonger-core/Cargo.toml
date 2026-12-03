@@ -1,5 +1,5 @@
 [package]
-name = "smr-core"
+name = "spacemonger-core"
 description = "Scanner, tree model and treemap layout (no UI)"
 version.workspace = true
 edition.workspace = true

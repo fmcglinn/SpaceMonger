@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/smr-core", "crates/smr-app"]
+members = ["crates/spacemonger-core", "crates/spacemonger-rs"]
 
 [workspace.package]
 version = "0.1.0"
@@ -9,7 +9,7 @@ license = "MIT"
 publish = false
 
 [workspace.dependencies]
-smr-core = { path = "crates/smr-core" }
+spacemonger-core = { path = "crates/spacemonger-core" }
 eframe = { version = "0.37.0", features = ["persistence"] }
 rayon = "1.12.0"
 trash = "5.4.0"

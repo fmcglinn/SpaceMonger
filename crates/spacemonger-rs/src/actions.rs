@@ -116,14 +116,15 @@ mod trash_tests {
     use super::*;
 
     /// Moves a scratch file to the real system Trash. Run by hand:
-    /// `cargo test -p smr-app -- --ignored trash_scratch_file`
+    /// `cargo test -p spacemonger-rs -- --ignored trash_scratch_file`
     #[test]
     #[ignore = "touches the real system Trash"]
     fn trash_scratch_file() {
-        let dir = std::env::temp_dir().join(format!("smr-trash-test-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("spacemonger-trash-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let f = dir.join("smr-trash-test.txt");
-        std::fs::write(&f, b"smr trash test").unwrap();
+        let f = dir.join("spacemonger-trash-test.txt");
+        std::fs::write(&f, b"spacemonger-rs trash test").unwrap();
         let res = move_to_trash(&f);
         let gone = !f.exists();
         let _ = std::fs::remove_dir_all(&dir);

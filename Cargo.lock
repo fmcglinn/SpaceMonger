@@ -3176,17 +3176,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "smr-app"
-version = "0.1.0"
-dependencies = [
- "eframe",
- "rfd",
- "smr-core",
- "trash",
-]
-
-[[package]]
-name = "smr-core"
+name = "spacemonger-core"
 version = "0.1.0"
 dependencies = [
  "globset",
@@ -3194,6 +3184,16 @@ dependencies = [
  "rayon",
  "tempfile",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "spacemonger-rs"
+version = "0.1.0"
+dependencies = [
+ "eframe",
+ "rfd",
+ "spacemonger-core",
+ "trash",
 ]
 
 [[package]]

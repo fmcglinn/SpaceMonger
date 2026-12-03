@@ -1,0 +1,15 @@
+[package]
+name = "smr-core"
+description = "Scanner, tree model and treemap layout (no UI)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

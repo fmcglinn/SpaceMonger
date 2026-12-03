@@ -1,0 +1,30 @@
+[workspace]
+resolver = "3"
+members = ["crates/smr-core", "crates/smr-app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+smr-core = { path = "crates/smr-core" }
+eframe = "0.37.0"
+rayon = "1.12.0"
+trash = "5.4.0"
+rfd = "0.18.0"
+globset = "0.4.22"
+libc = "0.2.191"
+windows-sys = "0.61.2"
+tempfile = "3.27.0"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

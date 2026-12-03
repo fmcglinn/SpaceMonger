@@ -1,3 +1,4 @@
+mod actions;
 mod app;
 mod autoshot;
 mod cli;

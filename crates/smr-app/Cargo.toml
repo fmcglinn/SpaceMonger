@@ -14,6 +14,7 @@ path = "src/main.rs"
 smr-core.workspace = true
 eframe.workspace = true
 rfd.workspace = true
+trash.workspace = true
 
 [lints]
 workspace = true

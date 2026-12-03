@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, RwLock, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui::{self, Key, Modifiers, RichText};
@@ -11,6 +11,7 @@ use smr_core::{
     ScanOptions, SizeMode, Tree, format, layout,
 };
 
+use crate::actions;
 use crate::autoshot::Autoshot;
 use crate::palette;
 use crate::treemap::{self, ColourMode, Style};
@@ -59,6 +60,15 @@ struct LayoutKey {
     generation: u64,
 }
 
+struct TrashJob {
+    node: NodeId,
+    path: PathBuf,
+    size: u64,
+    /// The tree the node belongs to, so a rescan in between is noticed.
+    tree: Arc<RwLock<Tree>>,
+    rx: mpsc::Receiver<Result<(), String>>,
+}
+
 pub struct SmrApp {
     root_path: Option<PathBuf>,
     scan: Option<Scan>,
@@ -95,6 +105,12 @@ pub struct SmrApp {
     layout_at: Instant,
 
     error: Option<String>,
+    /// Short-lived message in the status bar: text, is-error, when shown.
+    notice: Option<(String, bool, Instant)>,
+    /// Waiting for the user to confirm moving this node to the trash.
+    confirm_trash: Option<NodeId>,
+    /// A trash operation running in the background.
+    trash_job: Option<TrashJob>,
     title: String,
     autoshot: Option<Autoshot>,
 }
@@ -129,6 +145,9 @@ impl SmrApp {
             layout_key: None,
             layout_at: Instant::now(),
             error: None,
+            notice: None,
+            confirm_trash: None,
+            trash_job: None,
             title: String::new(),
             autoshot: Autoshot::from_env(),
         };
@@ -294,6 +313,13 @@ impl SmrApp {
                 self.selected = None;
             }
         }
+        let trash_key = ctx.input_mut(|i| {
+            i.consume_key(Modifiers::COMMAND, Key::Backspace)
+                || i.consume_key(Modifiers::NONE, Key::Delete)
+        });
+        if trash_key && self.can_trash(self.selected) {
+            self.confirm_trash = self.selected;
+        }
         if enter
             && let Some(s) = self.selected
             && t.node(s).kind == Kind::Dir
@@ -366,6 +392,142 @@ impl SmrApp {
             ui.label("Density");
             ui.add(egui::Slider::new(&mut self.density, -3..=3).show_value(false));
         });
+    }
+
+    fn notify(&mut self, text: String, is_error: bool) {
+        self.notice = Some((text, is_error, Instant::now()));
+    }
+
+    fn open_node(&mut self, tree: &Tree, id: NodeId) {
+        let path = tree.path(id);
+        if let Err(e) = actions::open(&path) {
+            self.notify(format!("Could not open {}: {e}", path.display()), true);
+        }
+    }
+
+    fn reveal_node(&mut self, tree: &Tree, id: NodeId) {
+        let path = tree.path(id);
+        if let Err(e) = actions::reveal(&path) {
+            self.notify(format!("Could not show {}: {e}", path.display()), true);
+        }
+    }
+
+    fn can_trash(&self, id: Option<NodeId>) -> bool {
+        id.is_some_and(|i| i != ROOT) && !self.scanning() && self.trash_job.is_none()
+    }
+
+    fn confirm_trash_dialog(&mut self, ctx: &egui::Context, tree: &Tree) {
+        let Some(id) = self.confirm_trash else { return };
+        let n = tree.node(id);
+        let path = tree.path(id);
+        let size = n.size.get(self.mode);
+        let mut decision = None;
+        let modal = egui::Modal::new(egui::Id::unique("confirm_trash")).show(ctx, |ui| {
+            ui.set_max_width(460.0);
+            ui.heading("Move to Trash?");
+            ui.add_space(6.0);
+            ui.label(RichText::new(path.display().to_string()).monospace());
+            let what = if n.kind == Kind::Dir {
+                format!(
+                    "Folder with {} items, {}",
+                    format::count(n.descendants),
+                    format::size(size)
+                )
+            } else {
+                format::size(size)
+            };
+            ui.label(what);
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if ui.button("Move to Trash").clicked() {
+                    decision = Some(true);
+                }
+                if ui.button("Cancel").clicked() {
+                    decision = Some(false);
+                }
+            });
+        });
+        if modal.should_close() && decision.is_none() {
+            decision = Some(false);
+        }
+        match decision {
+            Some(true) => {
+                self.confirm_trash = None;
+                self.start_trash(id, path, size);
+            }
+            Some(false) => self.confirm_trash = None,
+            None => {}
+        }
+    }
+
+    fn start_trash(&mut self, node: NodeId, path: PathBuf, size: u64) {
+        let Some(tree) = self.tree.clone() else {
+            return;
+        };
+        if std::fs::symlink_metadata(&path).is_err() {
+            self.notify(
+                format!("{} no longer exists; rescan to refresh", path.display()),
+                true,
+            );
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let p = path.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(actions::move_to_trash(&p));
+        });
+        self.trash_job = Some(TrashJob {
+            node,
+            path,
+            size,
+            tree,
+            rx,
+        });
+    }
+
+    /// Finish a background trash operation once it reports back.
+    fn poll_trash(&mut self) {
+        let Some(job) = &self.trash_job else { return };
+        let res = match job.rx.try_recv() {
+            Ok(r) => r,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => Err("trash worker stopped".to_owned()),
+        };
+        let job = self.trash_job.take().expect("checked above");
+        match res {
+            Ok(()) => {
+                let same_tree = self
+                    .tree
+                    .as_ref()
+                    .is_some_and(|t| Arc::ptr_eq(t, &job.tree));
+                if same_tree {
+                    let mut t = job.tree.write().expect("tree lock poisoned");
+                    let zoom_inside = t.ancestry(self.zoom).contains(&job.node);
+                    let sel_inside = self
+                        .selected
+                        .is_some_and(|s| t.ancestry(s).contains(&job.node));
+                    if zoom_inside {
+                        self.zoom = t.node(job.node).parent.unwrap_or(ROOT);
+                    }
+                    if sel_inside {
+                        self.selected = None;
+                    }
+                    t.remove(job.node);
+                }
+                self.notify(
+                    format!(
+                        "Moved {} to Trash ({})",
+                        job.path.display(),
+                        format::size(job.size)
+                    ),
+                    false,
+                );
+            }
+            Err(e) => self.notify(
+                format!("Could not move {} to Trash: {e}", job.path.display()),
+                true,
+            ),
+        }
     }
 
     fn filter_bar(&mut self, ui: &mut egui::Ui) {
@@ -493,6 +655,25 @@ impl SmrApp {
     }
 
     fn status_bar(&mut self, ui: &mut egui::Ui, tree: Option<&Tree>) {
+        if let Some((text, is_error, at)) = &self.notice {
+            if at.elapsed() < Duration::from_secs(8) {
+                let color = if *is_error {
+                    ui.visuals().error_fg_color
+                } else {
+                    ui.visuals().text_color()
+                };
+                ui.colored_label(color, text);
+                ui.ctx().request_repaint_after(Duration::from_secs(1));
+            } else {
+                self.notice = None;
+            }
+        }
+        if let Some(job) = &self.trash_job {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(format!("Moving {} to Trash…", job.path.display()));
+            });
+        }
         ui.horizontal(|ui| {
             if let Some(err) = &self.error {
                 ui.colored_label(ui.visuals().error_fg_color, err);
@@ -639,6 +820,33 @@ impl SmrApp {
         }
         ui.separator();
         if ui
+            .add_enabled(target.is_some(), egui::Button::new("Open"))
+            .clicked()
+        {
+            if let Some(t) = target {
+                self.open_node(tree, t);
+            }
+            ui.close();
+        }
+        let reveal = format!("Show in {}", actions::file_manager_name());
+        if ui
+            .add_enabled(target.is_some(), egui::Button::new(reveal))
+            .clicked()
+        {
+            if let Some(t) = target {
+                self.reveal_node(tree, t);
+            }
+            ui.close();
+        }
+        let trash_btn = ui
+            .add_enabled(self.can_trash(target), egui::Button::new("Move to Trash…"))
+            .on_disabled_hover_text("Not available while scanning");
+        if trash_btn.clicked() {
+            self.confirm_trash = target;
+            ui.close();
+        }
+        ui.separator();
+        if ui
             .add_enabled(target.is_some(), egui::Button::new("Copy path"))
             .clicked()
         {
@@ -685,7 +893,10 @@ fn pct(part: u64, whole: u64) -> String {
 impl eframe::App for SmrApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        self.handle_keys(&ctx);
+        self.poll_trash();
+        if self.confirm_trash.is_none() {
+            self.handle_keys(&ctx);
+        }
 
         // Hold one read lock for the whole frame. The scanner takes the write
         // lock briefly between batches, so this never stalls it for long.
@@ -740,9 +951,12 @@ impl eframe::App for SmrApp {
                 }
                 if resp.double_clicked()
                     && let Some(h) = it.hovered
-                    && t.node(h).kind == Kind::Dir
                 {
-                    self.zoom_to(h);
+                    if t.node(h).kind == Kind::Dir {
+                        self.zoom_to(h);
+                    } else {
+                        self.open_node(t, h);
+                    }
                 }
                 if resp.secondary_clicked() {
                     self.menu_target = it.hovered;
@@ -761,8 +975,14 @@ impl eframe::App for SmrApp {
                 }
             });
 
+        if let Some(t) = tree {
+            self.confirm_trash_dialog(&ctx, t);
+        }
         self.update_title(&ctx, tree);
         drop(guard);
+        if self.trash_job.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
 
         if self.scanning() {
             ctx.request_repaint_after(Duration::from_millis(100));

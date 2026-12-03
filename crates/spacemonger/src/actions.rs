@@ -116,7 +116,7 @@ mod trash_tests {
     use super::*;
 
     /// Moves a scratch file to the real system Trash. Run by hand:
-    /// `cargo test -p spacemonger-rs -- --ignored trash_scratch_file`
+    /// `cargo test -p spacemonger -- --ignored trash_scratch_file`
     #[test]
     #[ignore = "touches the real system Trash"]
     fn trash_scratch_file() {
@@ -124,7 +124,7 @@ mod trash_tests {
             std::env::temp_dir().join(format!("spacemonger-trash-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let f = dir.join("spacemonger-trash-test.txt");
-        std::fs::write(&f, b"spacemonger-rs trash test").unwrap();
+        std::fs::write(&f, b"spacemonger trash test").unwrap();
         let res = move_to_trash(&f);
         let gone = !f.exists();
         let _ = std::fs::remove_dir_all(&dir);

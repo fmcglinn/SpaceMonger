@@ -7,8 +7,8 @@ use std::time::Instant;
 use spacemonger_core::{Kind, Scan, ScanOptions, SizeMode, format};
 
 pub const USAGE: &str = "\
-usage: spacemonger-rs [<path>] open the viewer, optionally scanning <path>
-       spacemonger-rs --dump <path> [--top N] [--apparent] [--cross-fs]
+usage: spacemonger [<path>] open the viewer, optionally scanning <path>
+       spacemonger --dump <path> [--top N] [--apparent] [--cross-fs]
 
   --dump <path>  scan <path> and print the largest entries
   --top N        how many entries to print (default 20)
@@ -61,7 +61,7 @@ fn dump(a: DumpArgs) -> ExitCode {
     let scan = match Scan::start(&a.path, opts.clone()) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("spacemonger-rs: {}: {e}", a.path.display());
+            eprintln!("spacemonger: {}: {e}", a.path.display());
             return ExitCode::FAILURE;
         }
     };
@@ -76,7 +76,7 @@ fn dump(a: DumpArgs) -> ExitCode {
         // The reader went away (e.g. `| head`); that's not a failure.
         Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("spacemonger-rs: {e}");
+            eprintln!("spacemonger: {e}");
             ExitCode::FAILURE
         }
     }
@@ -127,7 +127,7 @@ pub fn run(args: &[String]) -> ExitCode {
         Ok(a) => dump(a),
         Err(msg) => {
             if !msg.is_empty() {
-                eprintln!("spacemonger-rs: {msg}");
+                eprintln!("spacemonger: {msg}");
             }
             eprintln!("{USAGE}");
             if msg.is_empty() {

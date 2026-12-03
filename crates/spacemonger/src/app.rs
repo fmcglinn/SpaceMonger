@@ -961,8 +961,8 @@ impl SpaceMongerApp {
 
     fn update_title(&mut self, ctx: &egui::Context, tree: Option<&Tree>) {
         let title = match tree {
-            Some(t) => format!("{} — SpaceMonger-rs", t.path(self.zoom).display()),
-            None => "SpaceMonger-rs".to_owned(),
+            Some(t) => format!("{} — SpaceMonger", t.path(self.zoom).display()),
+            None => "SpaceMonger".to_owned(),
         };
         if title != self.title {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));

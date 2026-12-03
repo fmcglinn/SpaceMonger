@@ -45,7 +45,7 @@ impl Autoshot {
             let ctx2 = ctx.clone();
             ctx.request_screenshot(move |img| {
                 if let Err(e) = write_bmp(&path, &img) {
-                    eprintln!("spacemonger-rs: screenshot {}: {e}", path.display());
+                    eprintln!("spacemonger: screenshot {}: {e}", path.display());
                 }
                 saved.store(true, Ordering::Release);
                 ctx2.request_repaint();

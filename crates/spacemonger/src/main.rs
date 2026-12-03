@@ -23,19 +23,19 @@ fn main() -> ExitCode {
 
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_title("SpaceMonger-rs")
+            .with_title("SpaceMonger")
             .with_inner_size([1100.0, 750.0])
             .with_min_inner_size([400.0, 300.0]),
         ..Default::default()
     };
     match eframe::run_native(
-        "spacemonger-rs",
+        "spacemonger",
         options,
         Box::new(move |cc| Ok(Box::new(app::SpaceMongerApp::new(cc, path)))),
     ) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("spacemonger-rs: {e}");
+            eprintln!("spacemonger: {e}");
             ExitCode::FAILURE
         }
     }

@@ -3176,6 +3176,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "spacemonger"
+version = "0.1.0"
+dependencies = [
+ "eframe",
+ "rfd",
+ "spacemonger-core",
+ "trash",
+]
+
+[[package]]
 name = "spacemonger-core"
 version = "0.1.0"
 dependencies = [
@@ -3184,16 +3194,6 @@ dependencies = [
  "rayon",
  "tempfile",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "spacemonger-rs"
-version = "0.1.0"
-dependencies = [
- "eframe",
- "rfd",
- "spacemonger-core",
- "trash",
 ]
 
 [[package]]

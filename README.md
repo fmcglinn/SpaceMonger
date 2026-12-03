@@ -1,10 +1,9 @@
-# SpaceMonger-rs
+# SpaceMonger
 
 A cross-platform disk-space viewer. It draws a folder or drive as nested boxes,
 each sized by the space it takes up, so the big things stand out at a glance.
 
-The name says what it is: a Rust port of the freeware SpaceMonger 1.4. It is
-not affiliated with Sean Werkema or with the commercial SpaceMonger 2 and 3.
+A Rust port of SpaceMonger 1.4, not affiliated with its author.
 
 ## Origin
 
@@ -18,9 +17,9 @@ everything else are new.
 ## Use
 
 ```sh
-spacemonger-rs                  # open the viewer
-spacemonger-rs ~/Downloads      # open and scan a folder
-spacemonger-rs --dump / --top 20 [--apparent] [--cross-fs]   # print the largest files
+spacemonger                  # open the viewer
+spacemonger ~/Downloads      # open and scan a folder
+spacemonger --dump / --top 20 [--apparent] [--cross-fs]   # print the largest files
 ```
 
 - **Open** lists your drives with free space, the last folder, or a folder
@@ -55,7 +54,7 @@ rescans.
 
 ### Debug aids
 
-`SPACEMONGER_SCREENSHOT=out.bmp spacemonger-rs <path>` saves the window once the scan finishes,
+`SPACEMONGER_SCREENSHOT=out.bmp spacemonger <path>` saves the window once the scan finishes,
 then quits. These variables also apply:
 
 - `SPACEMONGER_ZOOM=<relative path>` opens zoomed into that folder.
@@ -66,7 +65,7 @@ then quits. These variables also apply:
 
 ```
 crates/spacemonger-core/   scanner, tree model, treemap layout (no UI, unit-tested)
-crates/spacemonger-rs/     desktop app (egui/eframe), binary `spacemonger-rs`
+crates/spacemonger/     desktop app (egui/eframe), binary `spacemonger`
 ```
 
 ## Build

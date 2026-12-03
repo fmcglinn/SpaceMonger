@@ -1,3 +1,4 @@
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::Ordering;
@@ -69,8 +70,28 @@ fn dump(a: DumpArgs) -> ExitCode {
     let elapsed = start.elapsed();
     let t = tree.read().expect("tree lock poisoned");
 
+    let mut out = std::io::stdout().lock();
+    match report(&mut out, &a, &t, &progress, elapsed) {
+        Ok(()) => ExitCode::SUCCESS,
+        // The reader went away (e.g. `| head`); that's not a failure.
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("spacemonger-rs: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn report(
+    out: &mut impl Write,
+    a: &DumpArgs,
+    t: &spacemonger_core::Tree,
+    progress: &spacemonger_core::Progress,
+    elapsed: std::time::Duration,
+) -> std::io::Result<()> {
     let root = t.node(spacemonger_core::ROOT);
-    println!(
+    writeln!(
+        out,
         "{}  {}  ({} files, {} dirs, {} unreadable, {} other-fs skipped, {} excluded)  scanned in {:.2?}",
         a.path.display(),
         format::size(root.size.get(a.mode)),
@@ -80,9 +101,9 @@ fn dump(a: DumpArgs) -> ExitCode {
         format::count(progress.other_fs.load(Ordering::Relaxed)),
         format::count(progress.excluded.load(Ordering::Relaxed)),
         elapsed,
-    );
-    println!("total bytes: {}", root.size.get(a.mode));
-    println!();
+    )?;
+    writeln!(out, "total bytes: {}", root.size.get(a.mode))?;
+    writeln!(out)?;
     for id in t.largest(a.top, a.mode, true) {
         let n = t.node(id);
         let tag = match n.kind {
@@ -90,13 +111,14 @@ fn dump(a: DumpArgs) -> ExitCode {
             Kind::Dir => "/",
             Kind::Other => "@",
         };
-        println!(
+        writeln!(
+            out,
             "{:>10}  {}{tag}",
             format::size(n.size.get(a.mode)),
             t.path(id).display()
-        );
+        )?;
     }
-    ExitCode::SUCCESS
+    Ok(())
 }
 
 /// Run the command-line mode. `args` excludes the program name.

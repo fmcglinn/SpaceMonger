@@ -6,13 +6,34 @@
 //! underneath when the box is big enough.
 
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Vec2};
-use smr_core::{Layout, NodeId, SizeMode, Tree, format};
+use smr_core::{Category, Kind, Layout, NodeId, SizeMode, Tree, format};
 
-use crate::palette::{self, Shades};
+use crate::palette;
 
 /// Font for names inside boxes. The original used 9px "Small Fonts".
 pub fn box_font() -> FontId {
     FontId::proportional(10.0)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ColourMode {
+    /// Cycle eight colours by folder depth, as the original did.
+    #[default]
+    Depth,
+    /// Colour files by type; folders stay neutral.
+    FileType,
+}
+
+/// How to draw this frame.
+pub struct Style<'a> {
+    pub selected: Option<NodeId>,
+    pub mode: SizeMode,
+    pub colour: ColourMode,
+    /// Depth of the layout root in the tree, so colours don't shift on zoom.
+    pub depth_base: u16,
+    /// When a filter is active: which nodes match, indexed by node id.
+    /// Files that don't match are drawn dimmed.
+    pub matches: Option<&'a [bool]>,
 }
 
 /// What the pointer did on the treemap this frame.
@@ -23,15 +44,7 @@ pub struct Interaction {
 }
 
 /// Paint `layout` into the space available in `ui`.
-///
-/// The layout must have been computed for `area_size(ui)`.
-pub fn show(
-    ui: &mut egui::Ui,
-    tree: &Tree,
-    layout: &Layout,
-    selected: Option<NodeId>,
-    mode: SizeMode,
-) -> Interaction {
+pub fn show(ui: &mut egui::Ui, tree: &Tree, layout: &Layout, style: &Style<'_>) -> Interaction {
     let size = ui.available_size();
     let (response, painter) = ui.allocate_painter(size, Sense::click());
     let origin = response.rect.min;
@@ -54,7 +67,6 @@ pub fn show(
 
     let font = box_font();
     let line_h = ui.fonts_mut(|f| f.row_height(&font));
-    let text_color = Color32::BLACK;
 
     for (i, b) in layout.blocks.iter().enumerate() {
         let r = &b.rect;
@@ -67,43 +79,51 @@ pub fn show(
         }
         let p = painter.with_clip_rect(clip);
 
-        let is_selected = b.node.is_some() && b.node == selected;
-        let base = palette::by_depth(b.depth);
-        let shades: Shades = if is_selected {
-            palette::SELECTED
-        } else if lit[i] {
-            palette::hovered(base)
-        } else {
-            base
+        let depth = style.depth_base + b.depth;
+        let is_selected = b.node.is_some() && b.node == style.selected;
+        let mut shades = match (style.colour, b.node) {
+            (ColourMode::Depth, _) => palette::by_depth(depth),
+            // A filler takes the colour of the largest entry it stands for.
+            (ColourMode::FileType, _) if tree.node(b.rep).kind != Kind::Dir => {
+                palette::by_category(Category::of_name(tree.name(b.rep)))
+            }
+            (ColourMode::FileType, _) => palette::folder_neutral(depth),
         };
+        let dimmed = match (style.matches, b.node) {
+            (None, _) => false,
+            (Some(m), Some(n)) => !b.is_dir && !m[n as usize],
+            // Fillers stand in for many small entries; they can't be shown as matching.
+            (Some(_), None) => true,
+        };
+        if dimmed {
+            shades = palette::dim(shades);
+        }
+        if is_selected {
+            shades = palette::SELECTED;
+        } else if lit[i] {
+            shades = palette::hovered(shades);
+        }
 
         // Black outline, then bevel and fill inside it.
         p.rect_filled(outer, 0.0, Color32::BLACK);
         if w > 2.0 && h > 2.0 {
             let o = outer.min;
-            p.rect_filled(
-                Rect::from_min_size(o + Vec2::new(1.0, 1.0), Vec2::new(w - 2.0, h - 2.0)),
-                0.0,
-                shades.bright,
-            );
-            p.rect_filled(
-                Rect::from_min_size(o + Vec2::new(2.0, 2.0), Vec2::new(w - 3.0, h - 3.0)),
-                0.0,
-                shades.dark,
-            );
-            p.rect_filled(
-                Rect::from_min_size(o + Vec2::new(2.0, 2.0), Vec2::new(w - 4.0, h - 4.0)),
-                0.0,
-                shades.normal,
-            );
+            let at = |dx: f32, dy: f32, dw: f32, dh: f32| {
+                Rect::from_min_size(o + Vec2::new(dx, dy), Vec2::new(w - dw, h - dh))
+            };
+            p.rect_filled(at(1.0, 1.0, 2.0, 2.0), 0.0, shades.bright);
+            p.rect_filled(at(2.0, 2.0, 3.0, 3.0), 0.0, shades.dark);
+            p.rect_filled(at(2.0, 2.0, 4.0, 4.0), 0.0, shades.normal);
         }
 
         let Some(node) = b.node else { continue };
         let n = tree.node(node);
         let color = if is_selected {
             Color32::WHITE
+        } else if dimmed {
+            Color32::from_gray(90)
         } else {
-            text_color
+            Color32::BLACK
         };
         let name = n.name.to_string_lossy();
 
@@ -122,37 +142,19 @@ pub fn show(
         let show_details = r.h >= 36 && r.w >= 48;
         let lines = if show_details { 3.0 } else { 1.0 };
         let top = outer.center().y - lines * line_h / 2.0;
-        let fits_x = |text: &str| {
-            let tw = ui.fonts_mut(|f| {
-                f.layout_no_wrap(text.to_owned(), font.clone(), color)
-                    .size()
-                    .x
-            });
-            tw <= w - 4.0
-        };
         let put = |text: String, row: f32| {
             let y = top + row * line_h;
-            if fits_x(&text) {
-                p.text(
-                    Pos2::new(outer.center().x, y),
-                    Align2::CENTER_TOP,
-                    text,
-                    font.clone(),
-                    color,
-                );
+            let galley = p.layout_no_wrap(text, font.clone(), color);
+            let x = if galley.size().x <= w - 4.0 {
+                outer.center().x - galley.size().x / 2.0
             } else {
-                p.text(
-                    Pos2::new(outer.min.x + 3.0, y),
-                    Align2::LEFT_TOP,
-                    text,
-                    font.clone(),
-                    color,
-                );
-            }
+                outer.min.x + 3.0
+            };
+            p.galley(Pos2::new(x, y), galley, color);
         };
         put(name.into_owned(), 0.0);
         if show_details {
-            put(format::size(n.size.get(mode)), 1.0);
+            put(format::size(n.size.get(style.mode)), 1.0);
             if let Some(t) = n.mtime {
                 put(format::datetime(t), 2.0);
             }

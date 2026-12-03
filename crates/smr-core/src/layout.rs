@@ -105,6 +105,9 @@ impl Default for LayoutParams {
 pub struct Block {
     /// `None` for a filler box standing in for entries too small to show.
     pub node: Option<NodeId>,
+    /// The largest entry the box stands for: the node itself, or for a
+    /// filler the biggest of the entries it replaces.
+    pub rep: NodeId,
     /// Index of the enclosing folder block, or `None` at the top level.
     pub parent: Option<u32>,
     /// Nesting depth below the layout root (0 for its direct children).
@@ -237,19 +240,20 @@ impl Builder<'_> {
         } else if big_enough {
             let id = list[0];
             let is_dir = self.tree.node(id).kind == Kind::Dir;
-            let idx = self.push(Some(id), parent, depth, r, is_dir);
+            let idx = self.push(Some(id), id, parent, depth, r, is_dir);
             if is_dir {
                 let inner = Layout::inner(r, self.params);
                 self.folder(id, inner, Some(idx), depth + 1);
             }
         } else {
-            self.push(None, parent, depth, r, false);
+            self.push(None, list[0], parent, depth, r, false);
         }
     }
 
     fn push(
         &mut self,
         node: Option<NodeId>,
+        rep: NodeId,
         parent: Option<u32>,
         depth: u16,
         rect: Rect,
@@ -258,6 +262,7 @@ impl Builder<'_> {
         let idx = self.blocks.len() as u32;
         self.blocks.push(Block {
             node,
+            rep,
             parent,
             depth,
             rect,

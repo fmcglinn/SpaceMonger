@@ -7,12 +7,13 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Key, Modifiers, RichText};
 use smr_core::{
-    Kind, Layout, LayoutParams, NodeId, ROOT, Rect, Scan, ScanOptions, SizeMode, Tree, format,
-    layout,
+    Category, Kind, Layout, LayoutParams, NodeId, ROOT, Rect, Scan, ScanOptions, SizeMode, Tree,
+    format, layout,
 };
 
 use crate::autoshot::Autoshot;
-use crate::treemap;
+use crate::palette;
+use crate::treemap::{self, ColourMode, Style};
 
 /// While a scan runs, re-lay out at most this often.
 const LIVE_RELAYOUT: Duration = Duration::from_millis(250);
@@ -44,6 +45,9 @@ pub struct SmrApp {
 
     mode: SizeMode,
     density: i32,
+    colour: ColourMode,
+    /// Bytes per file category in the current view, refreshed with the layout.
+    legend: [u64; Category::ALL.len()],
 
     layout: Layout,
     layout_key: Option<LayoutKey>,
@@ -69,6 +73,8 @@ impl SmrApp {
             menu_target: None,
             mode: SizeMode::Allocated,
             density: 0,
+            colour: ColourMode::Depth,
+            legend: [0; Category::ALL.len()],
             layout: Layout::default(),
             layout_key: None,
             layout_at: Instant::now(),
@@ -80,6 +86,9 @@ impl SmrApp {
             app.start_scan(p);
             // Debug aid alongside SMR_SCREENSHOT: open zoomed into this subfolder.
             app.pending_zoom = std::env::var_os("SMR_ZOOM").map(PathBuf::from);
+            if std::env::var("SMR_COLOUR").is_ok_and(|v| v == "type") {
+                app.colour = ColourMode::FileType;
+            }
         }
         app
     }
@@ -188,6 +197,7 @@ impl SmrApp {
             self.mode,
         );
         self.layout_key = Some(key);
+        self.legend = smr_core::category::totals(tree, self.zoom, self.mode);
         self.layout_at = Instant::now();
     }
 
@@ -287,8 +297,39 @@ impl SmrApp {
                     ui.selectable_value(&mut self.mode, SizeMode::Allocated, "Size on disk");
                     ui.selectable_value(&mut self.mode, SizeMode::Apparent, "File length");
                 });
+            egui::ComboBox::from_id_salt("colour_mode")
+                .selected_text(match self.colour {
+                    ColourMode::Depth => "Colour by depth",
+                    ColourMode::FileType => "Colour by type",
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.colour, ColourMode::Depth, "Colour by depth");
+                    ui.selectable_value(&mut self.colour, ColourMode::FileType, "Colour by type");
+                });
             ui.label("Density");
             ui.add(egui::Slider::new(&mut self.density, -3..=3).show_value(false));
+        });
+    }
+
+    /// Swatch, name and share of the view for each file category present.
+    fn legend_row(&self, ui: &mut egui::Ui) {
+        let total: u64 = self.legend.iter().sum();
+        ui.horizontal_wrapped(|ui| {
+            let mut cats: Vec<Category> = Category::ALL
+                .into_iter()
+                .filter(|c| self.legend[c.index()] > 0)
+                .collect();
+            cats.sort_by_key(|c| std::cmp::Reverse(self.legend[c.index()]));
+            for c in cats {
+                let bytes = self.legend[c.index()];
+                let (rect, _) =
+                    ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
+                ui.painter()
+                    .rect_filled(rect, 2.0, palette::category_colour(c));
+                ui.label(format!("{} {}", c.label(), pct(bytes, total)))
+                    .on_hover_text(format::size(bytes));
+                ui.add_space(8.0);
+            }
         });
     }
 
@@ -503,7 +544,11 @@ fn pct(part: u64, whole: u64) -> String {
     if whole == 0 {
         return "–".to_owned();
     }
-    format!("{:.1}%", part as f64 * 100.0 / whole as f64)
+    let p = part as f64 * 100.0 / whole as f64;
+    if part > 0 && p < 0.1 {
+        return "<0.1%".to_owned();
+    }
+    format!("{p:.1}%")
 }
 
 impl eframe::App for SmrApp {
@@ -528,6 +573,9 @@ impl eframe::App for SmrApp {
             self.toolbar(ui);
             if let Some(t) = tree {
                 self.breadcrumb(ui, t);
+                if self.colour == ColourMode::FileType {
+                    self.legend_row(ui);
+                }
             }
             ui.add_space(2.0);
         });
@@ -542,7 +590,14 @@ impl eframe::App for SmrApp {
                     return;
                 };
                 self.ensure_layout(t, ui);
-                let it = treemap::show(ui, t, &self.layout, self.selected, self.mode);
+                let style = Style {
+                    selected: self.selected,
+                    mode: self.mode,
+                    colour: self.colour,
+                    depth_base: t.depth(self.zoom) as u16,
+                    matches: None,
+                };
+                let it = treemap::show(ui, t, &self.layout, &style);
                 let resp = &it.response;
 
                 if resp.clicked() {

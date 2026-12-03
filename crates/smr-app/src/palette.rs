@@ -72,3 +72,57 @@ pub const SELECTED: Shades = Shades {
     bright: Color32::BLACK,
     dark: Color32::BLACK,
 };
+
+fn lerp(a: Color32, b: Color32, t: f32) -> Color32 {
+    let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    Color32::from_rgb(m(a.r(), b.r()), m(a.g(), b.g()), m(a.b(), b.b()))
+}
+
+/// Normal/bright/dark from one base colour, matching the original's bevel.
+fn shades_of(c: Color32) -> Shades {
+    Shades {
+        normal: c,
+        bright: lerp(c, Color32::WHITE, 0.5),
+        dark: lerp(c, Color32::BLACK, 0.25),
+    }
+}
+
+/// One colour per category, light enough for black text.
+pub fn category_colour(c: smr_core::Category) -> Color32 {
+    use smr_core::Category::*;
+    match c {
+        Video => rgb(0xFF, 0x80, 0x80),
+        Audio => rgb(0xFF, 0xB0, 0x60),
+        Image => rgb(0xFF, 0xE0, 0x50),
+        Archive => rgb(0xB8, 0x98, 0xFF),
+        DiskImage => rgb(0xFF, 0x80, 0xD8),
+        Document => rgb(0x80, 0xC8, 0xFF),
+        Code => rgb(0x90, 0xE8, 0x90),
+        Executable => rgb(0x60, 0xE0, 0xD0),
+        Data => rgb(0xD8, 0xB8, 0x88),
+        Other => rgb(0xC8, 0xC8, 0xC8),
+    }
+}
+
+pub fn by_category(c: smr_core::Category) -> Shades {
+    shades_of(category_colour(c))
+}
+
+/// Folders in file-type mode: alternating light greys so files stand out.
+pub fn folder_neutral(depth: u16) -> Shades {
+    shades_of(if depth.is_multiple_of(2) {
+        Color32::from_gray(0xE4)
+    } else {
+        Color32::from_gray(0xCC)
+    })
+}
+
+/// Push a box toward dark grey, for entries a filter doesn't match.
+pub fn dim(s: Shades) -> Shades {
+    let g = Color32::from_gray(0x40);
+    Shades {
+        normal: lerp(s.normal, g, 0.75),
+        bright: lerp(s.bright, g, 0.75),
+        dark: lerp(s.dark, g, 0.75),
+    }
+}

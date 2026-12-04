@@ -30,11 +30,18 @@ fn main() -> ExitCode {
     };
 
     crash::install();
+    let mut viewport = eframe::egui::ViewportBuilder::default()
+        .with_title("SpaceMonger")
+        .with_inner_size([1100.0, 750.0])
+        .with_min_inner_size([400.0, 300.0]);
+    // Taskbar and title-bar icon on Windows and Linux. The macOS bundle has its own.
+    if let Ok(icon) =
+        eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/icon-256.png"))
+    {
+        viewport = viewport.with_icon(icon);
+    }
     let options = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_title("SpaceMonger")
-            .with_inner_size([1100.0, 750.0])
-            .with_min_inner_size([400.0, 300.0]),
+        viewport,
         ..Default::default()
     };
     match eframe::run_native(

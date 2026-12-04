@@ -5,19 +5,48 @@
 # and Dock would show "spacemonger". The bundle's Info.plist gives it its
 # proper name. The executable inside keeps the CLI name.
 #
-# Usage: scripts/bundle-macos.sh    -> target/release/SpaceMonger.app
+# Usage:
+#   scripts/bundle-macos.sh               host architecture only
+#   scripts/bundle-macos.sh --universal   arm64 + x86_64 (needs both rustup targets)
+#
+# Output: target/release/SpaceMonger.app
 set -eu
 
 cd "$(dirname "$0")/.."
 
-cargo build --release -p spacemonger
+# Oldest macOS the bundle claims to run on. Rust's aarch64-apple-darwin
+# target starts at 11.0; build x86_64 for the same floor.
+min_macos=11.0
+export MACOSX_DEPLOYMENT_TARGET="$min_macos"
+
+bin=target/release/spacemonger
+case "${1:-}" in
+    --universal)
+        for t in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --release --locked -p spacemonger --target "$t"
+        done
+        mkdir -p target/release
+        bin=target/release/spacemonger-universal
+        lipo -create -output "$bin" \
+            target/aarch64-apple-darwin/release/spacemonger \
+            target/x86_64-apple-darwin/release/spacemonger
+        ;;
+    "")
+        cargo build --release --locked -p spacemonger
+        ;;
+    *)
+        echo "usage: $0 [--universal]" >&2
+        exit 2
+        ;;
+esac
 
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
 app=target/release/SpaceMonger.app
 
 rm -rf "$app"
-mkdir -p "$app/Contents/MacOS"
-cp target/release/spacemonger "$app/Contents/MacOS/spacemonger"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+cp "$bin" "$app/Contents/MacOS/spacemonger"
+cp assets/icon.icns "$app/Contents/Resources/SpaceMonger.icns"
 
 cat > "$app/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -32,12 +61,16 @@ cat > "$app/Contents/Info.plist" <<EOF
     <string>io.github.fmcglinn.spacemonger</string>
     <key>CFBundleExecutable</key>
     <string>spacemonger</string>
+    <key>CFBundleIconFile</key>
+    <string>SpaceMonger</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
     <string>${version}</string>
     <key>CFBundleVersion</key>
     <string>${version}</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>${min_macos}</string>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSAppleEventsUsageDescription</key>
@@ -47,4 +80,7 @@ cat > "$app/Contents/Info.plist" <<EOF
 EOF
 
 plutil -lint "$app/Contents/Info.plist" >/dev/null
+# Re-sign ad hoc: copying the binary into the bundle leaves its linker
+# signature describing a bare executable, not the bundle.
+codesign --force --sign - "$app"
 echo "$app"

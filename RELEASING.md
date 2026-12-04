@@ -12,8 +12,10 @@
    **draft** release with the files, `SHA256SUMS` and the changelog section.
 5. Check the draft: download a file or two, compare checksums, read the notes.
    Then publish it.
-6. Publishing triggers `.github/workflows/tap.yml`, which updates the cask
-   in `fmcglinn/homebrew-tap` (once the tap app is set up, below).
+6. Publishing triggers `.github/workflows/tap.yml`, which asks
+   `fmcglinn/homebrew-tap` to update the cask now (once the tap app is set
+   up, below). The tap also checks daily, so the cask catches up even
+   without the app.
 
 To build all the files without releasing, run the release workflow by hand
 (Actions → release → Run workflow). The files are kept as workflow artifacts.
@@ -43,17 +45,22 @@ tap app's client ID.
 
 ## The tap GitHub App
 
-tap.yml calls the reusable `update-cask.yml` workflow in
-`fmcglinn/homebrew-tap`, pinned to a commit (Dependabot proposes updates).
-That workflow pushes as a GitHub App, so no long-lived token is stored.
-Each run gets a token that lasts an hour, is limited to the tap
-repository, and is revoked when the job ends. The same app serves every
+`fmcglinn/homebrew-tap` updates its own casks: its `update-cask.yml` reads
+SpaceMonger's latest public release and commits with the tap's own token,
+daily and on demand. tap.yml only starts that workflow, so the cask updates
+minutes after a release instead of the next day.
+
+Starting it takes the tap GitHub App with **Actions: read and write** on
+the tap and nothing else. Each run gets a token that lasts an hour and is
+revoked when the job ends. If the key leaked, it could start, cancel or
+disable the tap's workflows, but not change any cask. One app serves every
 project that publishes to the tap. To set it up (once):
 
 1. GitHub → Settings → Developer settings → GitHub Apps → New GitHub App.
-   Name it for the tap, not one project (e.g. `fmcglinn-tap-bot`), set any homepage URL, untick Webhook
-   → Active, and give it **Repository permissions → Contents: Read and
-   write** and nothing else. "Only on this account".
+   Name it for the tap (e.g. `fmcglinn-tap-bot`), set any homepage URL,
+   untick Webhook → Active, give it **Repository permissions → Actions:
+   Read and write** and nothing else (Metadata: Read is added
+   automatically), and choose "Only on this account".
 2. On the app's page, note the **Client ID** and generate a **private key**
    (a .pem downloads).
 3. Install the app on your account and choose **Only select repositories →
@@ -66,8 +73,8 @@ project that publishes to the tap. To set it up (once):
    Then delete the downloaded .pem. Use a separate private key for each
    project, so one can be revoked without touching the others.
 
-The cask commits appear as `<app-name>[bot]`. To rotate, generate a new key
-on the app's page, update the secret and delete the old key.
+To rotate, generate a new key on the app's page, update the secret and
+delete the old key.
 
 ## Turning on signing later
 

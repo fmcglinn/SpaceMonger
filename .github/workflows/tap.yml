@@ -1,26 +1,35 @@
 name: tap
 
-# When a release is published, point the Homebrew cask in
-# fmcglinn/homebrew-tap at its .dmg. The work is done by the tap's
-# reusable workflow, which pushes as the tap GitHub App. Needs the
-# repository variable TAP_APP_CLIENT_ID and the secret TAP_APP_PRIVATE_KEY;
-# without the variable the job is skipped.
+# When a release is published, ask fmcglinn/homebrew-tap to update the
+# SpaceMonger cask now rather than at its daily run. The tap reads the
+# release itself and commits with its own token; this only starts its
+# workflow, as the tap GitHub App with Actions write on the tap and no
+# access to its files.
+#
+# Needs the repository variable TAP_APP_CLIENT_ID and the secret
+# TAP_APP_PRIVATE_KEY; without the variable the job is skipped.
 
 on:
   release:
     types: [published]
 
-permissions:
-  contents: read
+permissions: {}
 
 jobs:
-  cask:
+  nudge:
     if: vars.TAP_APP_CLIENT_ID != ''
-    uses: fmcglinn/homebrew-tap/.github/workflows/update-cask.yml@0a34116a50516350f8ca9c219964d407da07b50d # main
-    with:
-      cask: spacemonger
-      tag: ${{ github.event.release.tag_name }}
-      asset: SpaceMonger-{version}-macos-universal.dmg
-      client-id: ${{ vars.TAP_APP_CLIENT_ID }}
-    secrets:
-      app-private-key: ${{ secrets.TAP_APP_PRIVATE_KEY }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Get a token for the tap
+        id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.TAP_APP_CLIENT_ID }}
+          private-key: ${{ secrets.TAP_APP_PRIVATE_KEY }}
+          owner: fmcglinn
+          repositories: homebrew-tap
+          permission-actions: write
+      - name: Start the tap's cask update
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+        run: gh workflow run update-cask.yml --repo fmcglinn/homebrew-tap -f cask=spacemonger

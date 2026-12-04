@@ -43,12 +43,15 @@ tap app's client ID.
 
 ## The tap GitHub App
 
-tap.yml pushes to `fmcglinn/homebrew-tap` as a GitHub App, so no long-lived
-token is stored. Each run gets a token that lasts an hour, is limited to the
-tap repository, and is revoked when the job ends. To set it up:
+tap.yml calls the reusable `update-cask.yml` workflow in
+`fmcglinn/homebrew-tap`, pinned to a commit (Dependabot proposes updates).
+That workflow pushes as a GitHub App, so no long-lived token is stored.
+Each run gets a token that lasts an hour, is limited to the tap
+repository, and is revoked when the job ends. The same app serves every
+project that publishes to the tap. To set it up (once):
 
 1. GitHub → Settings → Developer settings → GitHub Apps → New GitHub App.
-   Name it (e.g. `spacemonger-tap`), set any homepage URL, untick Webhook
+   Name it for the tap, not one project (e.g. `fmcglinn-tap-bot`), set any homepage URL, untick Webhook
    → Active, and give it **Repository permissions → Contents: Read and
    write** and nothing else. "Only on this account".
 2. On the app's page, note the **Client ID** and generate a **private key**
@@ -60,7 +63,8 @@ tap repository, and is revoked when the job ends. To set it up:
    the .pem), or from the CLI:
    `gh variable set TAP_APP_CLIENT_ID --repo fmcglinn/SpaceMonger` and
    `gh secret set TAP_APP_PRIVATE_KEY --repo fmcglinn/SpaceMonger < key.pem`.
-   Then delete the downloaded .pem.
+   Then delete the downloaded .pem. Use a separate private key for each
+   project, so one can be revoked without touching the others.
 
 The cask commits appear as `<app-name>[bot]`. To rotate, generate a new key
 on the app's page, update the secret and delete the old key.

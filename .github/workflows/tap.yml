@@ -1,14 +1,10 @@
 name: tap
 
 # When a release is published, point the Homebrew cask in
-# fmcglinn/homebrew-tap at its .dmg.
-#
-# Pushes as a GitHub App installed on the tap repository only, with
-# Contents read/write. Each run gets a token that lasts an hour and is
-# revoked when the job ends. Needs:
-#   vars.TAP_APP_CLIENT_ID      the app's client ID (not secret)
-#   secrets.TAP_APP_PRIVATE_KEY a private key generated for the app
-# Without them the job notes that and does nothing.
+# fmcglinn/homebrew-tap at its .dmg. The work is done by the tap's
+# reusable workflow, which pushes as the tap GitHub App. Needs the
+# repository variable TAP_APP_CLIENT_ID and the secret TAP_APP_PRIVATE_KEY;
+# without the variable the job is skipped.
 
 on:
   release:
@@ -19,62 +15,12 @@ permissions:
 
 jobs:
   cask:
-    runs-on: ubuntu-latest
-    env:
-      CLIENT_ID: ${{ vars.TAP_APP_CLIENT_ID }}
-      HAS_KEY: ${{ secrets.TAP_APP_PRIVATE_KEY != '' }}
-      TAG: ${{ github.event.release.tag_name }}
-    steps:
-      - name: Check for the tap app
-        if: env.CLIENT_ID == '' || env.HAS_KEY != 'true'
-        run: echo "::notice::TAP_APP_CLIENT_ID or TAP_APP_PRIVATE_KEY is not set; the Homebrew cask was not updated"
-      - name: Read the release
-        id: rel
-        if: env.CLIENT_ID != '' && env.HAS_KEY == 'true'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          echo "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' || {
-            echo "::error::unexpected tag '$TAG'"
-            exit 1
-          }
-          version=${TAG#v}
-          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" \
-            --pattern "SpaceMonger-$version-macos-universal.dmg"
-          sha=$(sha256sum "SpaceMonger-$version-macos-universal.dmg" | cut -d' ' -f1)
-          echo "version=$version" >>"$GITHUB_OUTPUT"
-          echo "sha=$sha" >>"$GITHUB_OUTPUT"
-      - name: Get a token for the tap
-        id: app
-        if: env.CLIENT_ID != '' && env.HAS_KEY == 'true'
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
-        with:
-          client-id: ${{ vars.TAP_APP_CLIENT_ID }}
-          private-key: ${{ secrets.TAP_APP_PRIVATE_KEY }}
-          owner: fmcglinn
-          repositories: homebrew-tap
-          permission-contents: write
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: env.CLIENT_ID != '' && env.HAS_KEY == 'true'
-        with:
-          repository: fmcglinn/homebrew-tap
-          token: ${{ steps.app.outputs.token }}
-          path: tap
-      - name: Update and push the cask
-        if: env.CLIENT_ID != '' && env.HAS_KEY == 'true'
-        working-directory: tap
-        env:
-          VERSION: ${{ steps.rel.outputs.version }}
-          SHA: ${{ steps.rel.outputs.sha }}
-          APP_SLUG: ${{ steps.app.outputs.app-slug }}
-          GH_TOKEN: ${{ steps.app.outputs.token }}
-        run: |
-          sed -i -e "s/^  version \".*\"/  version \"$VERSION\"/" \
-                 -e "s/^  sha256 \".*\"/  sha256 \"$SHA\"/" Casks/spacemonger.rb
-          git diff --exit-code --quiet && { echo "cask already at $VERSION"; exit 0; }
-          # Commit as the app's bot account, so the tap's history says who changed it.
-          bot_id=$(gh api "/users/${APP_SLUG}%5Bbot%5D" --jq .id)
-          git config user.name "${APP_SLUG}[bot]"
-          git config user.email "${bot_id}+${APP_SLUG}[bot]@users.noreply.github.com"
-          git commit -am "spacemonger $VERSION"
-          git push
+    if: vars.TAP_APP_CLIENT_ID != ''
+    uses: fmcglinn/homebrew-tap/.github/workflows/update-cask.yml@0a34116a50516350f8ca9c219964d407da07b50d # main
+    with:
+      cask: spacemonger
+      tag: ${{ github.event.release.tag_name }}
+      asset: SpaceMonger-{version}-macos-universal.dmg
+      client-id: ${{ vars.TAP_APP_CLIENT_ID }}
+    secrets:
+      app-private-key: ${{ secrets.TAP_APP_PRIVATE_KEY }}

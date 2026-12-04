@@ -197,12 +197,14 @@ impl SpaceMongerApp {
         }
     }
 
-    fn rescan(&mut self) {
+    /// Scan the same folder again, keeping the zoom. `tree` is the current
+    /// tree, passed in by callers that already hold its read lock: taking it
+    /// a second time on one thread can deadlock if the scanner is waiting to write.
+    fn rescan(&mut self, tree: Option<&Tree>) {
         let Some(root) = self.root_path.clone() else {
             return;
         };
-        let rel = self.tree.as_ref().and_then(|t| {
-            let t = t.read().ok()?;
+        let rel = tree.and_then(|t| {
             t.path(self.zoom)
                 .strip_prefix(&root)
                 .ok()
@@ -305,13 +307,14 @@ impl SpaceMongerApp {
         if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F)) {
             ctx.memory_mut(|m| m.request_focus(egui::Id::unique(FILTER_ID)));
         }
-        if rescan {
-            self.rescan();
-        }
         let Some(tree) = self.tree.clone() else {
             return;
         };
         let t = tree.read().expect("tree lock poisoned");
+        if rescan {
+            self.rescan(Some(&t));
+            return;
+        }
         if up {
             self.zoom_out(&t);
         }
@@ -340,7 +343,7 @@ impl SpaceMongerApp {
         }
     }
 
-    fn toolbar(&mut self, ui: &mut egui::Ui) {
+    fn toolbar(&mut self, ui: &mut egui::Ui, tree: Option<&Tree>) {
         ui.horizontal(|ui| {
             ui.menu_button("📂 Open", |ui| self.open_menu(ui))
                 .response
@@ -359,7 +362,7 @@ impl SpaceMongerApp {
                 .on_hover_text("Scan again (F5)")
                 .clicked()
             {
-                self.rescan();
+                self.rescan(tree);
             }
             ui.separator();
             let can_up = self.zoom != ROOT;
@@ -367,9 +370,9 @@ impl SpaceMongerApp {
                 .add_enabled(can_up, egui::Button::new("⬆ Up"))
                 .on_hover_text("Zoom out (Backspace)")
                 .clicked()
-                && let Some(tree) = self.tree.clone()
+                && let Some(t) = tree
             {
-                self.zoom_out(&tree.read().expect("tree lock poisoned"));
+                self.zoom_out(t);
             }
             if ui
                 .add_enabled(can_up, egui::Button::new("⏫ Top"))
@@ -1031,7 +1034,7 @@ impl eframe::App for SpaceMongerApp {
 
         egui::Panel::top("toolbar").show(ui, |ui| {
             ui.add_space(2.0);
-            self.toolbar(ui);
+            self.toolbar(ui, tree);
             if tree.is_some() {
                 self.filter_bar(ui);
             }

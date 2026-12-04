@@ -21,7 +21,9 @@ The builds are not yet signed by Apple or Microsoft, so the first launch
 needs one extra step.
 
 - **macOS (Homebrew):** `brew install --cask fmcglinn/tap/spacemonger`.
-  This also puts `spacemonger` on your PATH.
+  This also puts `spacemonger` on your PATH. Open SpaceMonger from
+  Applications once and approve it as below first: until then macOS stops
+  the `spacemonger` command without a message.
 - **macOS (download):** open the `.dmg` and drag SpaceMonger to
   Applications. If macOS says it can't check the app, open System Settings
   → Privacy & Security and click **Open Anyway** next to SpaceMonger.

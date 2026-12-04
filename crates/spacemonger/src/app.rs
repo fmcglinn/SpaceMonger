@@ -118,6 +118,9 @@ pub struct SpaceMongerApp {
     confirm_trash: Option<NodeId>,
     /// A trash operation running in the background.
     trash_job: Option<TrashJob>,
+    /// Results of Get Info / Properties requests run off the UI thread.
+    info_tx: mpsc::Sender<(PathBuf, std::io::Result<()>)>,
+    info_rx: mpsc::Receiver<(PathBuf, std::io::Result<()>)>,
     title: String,
     autoshot: Option<Autoshot>,
     /// Crash reports from earlier runs, waiting to be shown.
@@ -129,6 +132,7 @@ pub struct SpaceMongerApp {
 
 impl SpaceMongerApp {
     pub fn new(cc: &eframe::CreationContext<'_>, path: Option<PathBuf>) -> Self {
+        let (info_tx, info_rx) = mpsc::channel();
         let mut app = SpaceMongerApp {
             root_path: None,
             scan: None,
@@ -161,6 +165,8 @@ impl SpaceMongerApp {
             notice: None,
             confirm_trash: None,
             trash_job: None,
+            info_tx,
+            info_rx,
             title: String::new(),
             autoshot: Autoshot::from_env(),
             crash_reports: crash::pending(),
@@ -594,6 +600,39 @@ impl SpaceMongerApp {
         let path = tree.path(id);
         if let Err(e) = actions::reveal(&path) {
             self.notify(format!("Could not show {}: {e}", path.display()), true);
+        }
+    }
+
+    fn info_node(&mut self, ctx: &egui::Context, tree: &Tree, id: NodeId) {
+        let path = tree.path(id);
+        if cfg!(windows) {
+            // The Properties sheet lives on the calling thread's message loop.
+            let res = actions::show_info(&path);
+            let _ = self.info_tx.send((path, res));
+        } else {
+            // Finder can block on the Automation prompt; keep the UI live.
+            let tx = self.info_tx.clone();
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let res = actions::show_info(&path);
+                let _ = tx.send((path, res));
+                ctx.request_repaint();
+            });
+        }
+    }
+
+    fn poll_info(&mut self) {
+        while let Ok((path, res)) = self.info_rx.try_recv() {
+            if let Err(e) = res {
+                self.notify(
+                    format!(
+                        "Could not show {} for {}: {e}",
+                        actions::info_label(),
+                        path.display()
+                    ),
+                    true,
+                );
+            }
         }
     }
 
@@ -1131,6 +1170,15 @@ impl SpaceMongerApp {
             }
             ui.close();
         }
+        if ui
+            .add_enabled(target.is_some(), egui::Button::new(actions::info_label()))
+            .clicked()
+        {
+            if let Some(t) = target {
+                self.info_node(ui.ctx(), tree, t);
+            }
+            ui.close();
+        }
         let trash_btn = ui
             .add_enabled(self.can_trash(target), egui::Button::new("Move to Trash…"))
             .on_disabled_hover_text("Not available while scanning");
@@ -1204,6 +1252,7 @@ impl eframe::App for SpaceMongerApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll_trash();
+        self.poll_info();
         if self.confirm_trash.is_none() && self.crash_reports.is_empty() {
             self.handle_keys(&ctx);
         }

@@ -1,4 +1,4 @@
-//! Open, reveal and trash, per platform.
+//! Open, reveal, show info and trash, per platform.
 //!
 //! Every command runs a program with explicit arguments, never through a
 //! shell, so names are never interpreted.
@@ -55,26 +55,121 @@ pub fn reveal(path: &Path) -> io::Result<()> {
         // The freedesktop FileManager1 interface selects the item in
         // Nautilus, Dolphin, Nemo, Caja and others. Fall back to opening the
         // parent folder.
-        let uri = file_uri(path);
-        let status = Command::new("dbus-send")
-            .args([
-                "--session",
-                "--print-reply",
-                "--dest=org.freedesktop.FileManager1",
-                "--type=method_call",
-                "/org/freedesktop/FileManager1",
-                "org.freedesktop.FileManager1.ShowItems",
-            ])
-            .arg(format!("array:string:{uri}"))
-            .arg("string:")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        match status {
-            Ok(s) if s.success() => Ok(()),
-            _ => open(path.parent().unwrap_or(path)),
+        match file_manager1("ShowItems", path) {
+            Ok(()) => Ok(()),
+            Err(_) => open(path.parent().unwrap_or(path)),
         }
+    }
+}
+
+/// What the file manager's info window is called here, for menu labels.
+pub fn info_label() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "Get Info"
+    } else {
+        "Properties"
+    }
+}
+
+/// Open the system's own info window for the item: Finder's Get Info,
+/// Explorer's Properties, or the file manager's properties dialog.
+///
+/// On macOS this waits for Finder, and the first call can wait on the
+/// Automation permission prompt, so call it off the UI thread there. On
+/// Windows the Properties sheet belongs to the calling thread's message loop,
+/// so call it on the UI thread.
+pub fn show_info(path: &Path) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        // The path is passed as an argument, never spliced into the script,
+        // so no file name can change what the script does.
+        let out = Command::new("osascript")
+            .args([
+                "-e",
+                "on run argv",
+                "-e",
+                "set f to (POSIX file (item 1 of argv)) as alias",
+                "-e",
+                "tell application \"Finder\"",
+                "-e",
+                "activate",
+                "-e",
+                "open information window of f",
+                "-e",
+                "end tell",
+                "-e",
+                "end run",
+            ])
+            .arg(path)
+            .stdin(Stdio::null())
+            .output()?;
+        if out.status.success() {
+            return Ok(());
+        }
+        let err = String::from_utf8_lossy(&out.stderr);
+        // -1743: the user has not allowed SpaceMonger to control Finder.
+        let msg = if err.contains("-1743") {
+            "SpaceMonger is not allowed to control Finder. Allow it in System Settings \
+             → Privacy & Security → Automation"
+                .to_owned()
+        } else {
+            err.trim().to_owned()
+        };
+        Err(io::Error::other(msg))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::UI::Shell::{SHOP_FILEPATH, SHObjectProperties};
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: `wide` is NUL-terminated and outlives the call; a null
+        // owner window and a null page name are allowed.
+        let ok = unsafe {
+            SHObjectProperties(
+                std::ptr::null_mut(),
+                SHOP_FILEPATH as u32,
+                wide.as_ptr(),
+                std::ptr::null(),
+            )
+        };
+        if ok != 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        file_manager1("ShowItemProperties", path)
+    }
+}
+
+/// Call a freedesktop FileManager1 method on one item.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn file_manager1(method: &str, path: &Path) -> io::Result<()> {
+    let status = Command::new("dbus-send")
+        .args([
+            "--session",
+            "--print-reply",
+            "--dest=org.freedesktop.FileManager1",
+            "--type=method_call",
+            "/org/freedesktop/FileManager1",
+        ])
+        .arg(format!("org.freedesktop.FileManager1.{method}"))
+        .arg(format!("array:string:{}", file_uri(path)))
+        .arg("string:")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other("the file manager did not respond"))
     }
 }
 

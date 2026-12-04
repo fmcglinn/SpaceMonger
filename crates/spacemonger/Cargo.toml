@@ -16,6 +16,9 @@ eframe.workspace = true
 rfd.workspace = true
 trash.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_UI_Shell"] }
+
 [dev-dependencies]
 tempfile.workspace = true
 

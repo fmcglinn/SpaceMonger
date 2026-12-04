@@ -40,6 +40,8 @@ cat > "$app/Contents/Info.plist" <<EOF
     <string>${version}</string>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>SpaceMonger asks Finder to open Get Info windows.</string>
 </dict>
 </plist>
 EOF

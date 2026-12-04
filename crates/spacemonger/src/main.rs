@@ -4,6 +4,7 @@ mod autoshot;
 mod cli;
 mod crash;
 mod palette;
+mod selection;
 mod treemap;
 
 use std::process::ExitCode;

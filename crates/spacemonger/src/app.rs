@@ -17,6 +17,7 @@ use crate::actions;
 use crate::autoshot::Autoshot;
 use crate::crash;
 use crate::palette;
+use crate::selection::{Selection, Toggle};
 use crate::treemap::{self, ColourMode, Style};
 
 const MB: u64 = 1024 * 1024;
@@ -48,6 +49,8 @@ const AGE_CHOICES: [(&str, Option<Age>); 5] = [
     ),
 ];
 const FILTER_ID: &str = "filter_text";
+/// Open, Show in and Get Info act on at most this many items at once.
+const MAX_BULK: usize = 20;
 
 /// While a scan runs, re-lay out at most this often.
 const LIVE_RELAYOUT: Duration = Duration::from_millis(250);
@@ -64,12 +67,17 @@ struct LayoutKey {
 }
 
 struct TrashJob {
-    node: NodeId,
-    path: PathBuf,
-    size: u64,
-    /// The tree the node belongs to, so a rescan in between is noticed.
+    /// Node, path and size of each item, in the order they are trashed.
+    items: Vec<(NodeId, PathBuf, u64)>,
+    /// The tree the nodes belong to, so a rescan in between is noticed.
     tree: Arc<RwLock<Tree>>,
-    rx: mpsc::Receiver<Result<(), String>>,
+    /// One result per item, tagged with its index in `items`.
+    rx: mpsc::Receiver<(usize, Result<(), String>)>,
+    /// Results received so far.
+    done: usize,
+    moved: usize,
+    moved_bytes: u64,
+    failed: Vec<(NodeId, PathBuf, String)>,
 }
 
 pub struct SpaceMongerApp {
@@ -82,7 +90,7 @@ pub struct SpaceMongerApp {
     zoom: NodeId,
     /// After a rescan, zoom back to this path (relative to the root) once it appears.
     pending_zoom: Option<PathBuf>,
-    selected: Option<NodeId>,
+    selection: Selection,
     /// Box the context menu was opened on.
     menu_target: Option<NodeId>,
 
@@ -114,8 +122,8 @@ pub struct SpaceMongerApp {
     last_path: Option<PathBuf>,
     /// Short-lived message in the status bar: text, is-error, when shown.
     notice: Option<(String, bool, Instant)>,
-    /// Waiting for the user to confirm moving this node to the trash.
-    confirm_trash: Option<NodeId>,
+    /// Waiting for the user to confirm moving these nodes to the trash.
+    confirm_trash: Option<Vec<NodeId>>,
     /// A trash operation running in the background.
     trash_job: Option<TrashJob>,
     /// Results of Get Info / Properties requests run off the UI thread.
@@ -141,7 +149,7 @@ impl SpaceMongerApp {
             finished_in: None,
             zoom: ROOT,
             pending_zoom: None,
-            selected: None,
+            selection: Selection::default(),
             menu_target: None,
             mode: SizeMode::Allocated,
             density: 0,
@@ -203,7 +211,7 @@ impl SpaceMongerApp {
                 self.started = Instant::now();
                 self.finished_in = None;
                 self.zoom = ROOT;
-                self.selected = None;
+                self.selection.clear();
                 self.menu_target = None;
                 self.layout_key = None;
                 self.error = None;
@@ -251,7 +259,11 @@ impl SpaceMongerApp {
 
     fn zoom_to(&mut self, id: NodeId) {
         self.zoom = id;
-        self.selected = None;
+        // A selection of several items is kept while moving around, so it
+        // can be gathered from different folders.
+        if self.selection.len() <= 1 {
+            self.selection.clear();
+        }
         self.pending_zoom = None;
     }
 
@@ -259,7 +271,9 @@ impl SpaceMongerApp {
         if let Some(p) = tree.node(self.zoom).parent {
             let from = self.zoom;
             self.zoom_to(p);
-            self.selected = Some(from);
+            if self.selection.is_empty() {
+                self.selection.set_one(Some(from));
+            }
         }
     }
 
@@ -340,18 +354,18 @@ impl SpaceMongerApp {
             if self.scanning() {
                 self.cancel_scan();
             } else {
-                self.selected = None;
+                self.selection.clear();
             }
         }
         let trash_key = ctx.input_mut(|i| {
             i.consume_key(Modifiers::COMMAND, Key::Backspace)
                 || i.consume_key(Modifiers::NONE, Key::Delete)
         });
-        if trash_key && self.can_trash(self.selected) {
-            self.confirm_trash = self.selected;
+        if trash_key && self.can_trash(self.selection.items()) {
+            self.confirm_trash = Some(self.selection.items().to_vec());
         }
         if enter
-            && let Some(s) = self.selected
+            && let Some(s) = self.selection.single()
             && t.node(s).kind == Kind::Dir
         {
             self.zoom_to(s);
@@ -636,34 +650,80 @@ impl SpaceMongerApp {
         }
     }
 
-    fn can_trash(&self, id: Option<NodeId>) -> bool {
-        id.is_some_and(|i| i != ROOT) && !self.scanning() && self.trash_job.is_none()
+    /// Cmd/Ctrl-click: add the box to the selection or take it out.
+    fn toggle_selected(&mut self, tree: &Tree, id: NodeId) {
+        match self.selection.toggle(tree, id) {
+            Toggle::Added | Toggle::Removed => {}
+            Toggle::Covered(folder) => self.notify(
+                format!("Already included in {}", tree.path(folder).display()),
+                false,
+            ),
+            Toggle::Ignored => self.notify(
+                "The whole scan can't be part of a multiple selection".to_owned(),
+                false,
+            ),
+        }
+    }
+
+    fn can_trash(&self, ids: &[NodeId]) -> bool {
+        !ids.is_empty() && !ids.contains(&ROOT) && !self.scanning() && self.trash_job.is_none()
     }
 
     fn confirm_trash_dialog(&mut self, ctx: &egui::Context, tree: &Tree) {
-        let Some(id) = self.confirm_trash else { return };
-        let n = tree.node(id);
-        let path = tree.path(id);
-        let size = n.size.get(self.mode);
+        let Some(ids) = &self.confirm_trash else {
+            return;
+        };
+        let items: Vec<(NodeId, PathBuf, u64)> = ids
+            .iter()
+            .map(|&id| (id, tree.path(id), tree.size(id, self.mode)))
+            .collect();
+        let total: u64 = items.iter().map(|i| i.2).sum();
         let mut decision = None;
         let modal = egui::Modal::new(egui::Id::unique("confirm_trash")).show(ctx, |ui| {
-            ui.set_max_width(460.0);
-            ui.heading("Move to Trash?");
-            ui.add_space(6.0);
-            ui.label(RichText::new(path.display().to_string()).monospace());
-            let what = if n.kind == Kind::Dir {
-                format!(
-                    "Folder with {} items, {}",
-                    format::count(n.descendants),
-                    format::size(size)
-                )
+            ui.set_max_width(560.0);
+            if let [(id, path, size)] = items.as_slice() {
+                let n = tree.node(*id);
+                ui.heading("Move to Trash?");
+                ui.add_space(6.0);
+                ui.label(RichText::new(path.display().to_string()).monospace());
+                let what = if n.kind == Kind::Dir {
+                    format!(
+                        "Folder with {} items, {}",
+                        format::count(n.descendants),
+                        format::size(*size)
+                    )
+                } else {
+                    format::size(*size)
+                };
+                ui.label(what);
             } else {
-                format::size(size)
-            };
-            ui.label(what);
+                ui.heading(format!("Move {} items to Trash?", items.len()));
+                ui.add_space(6.0);
+                egui::ScrollArea::vertical()
+                    .max_height(280.0)
+                    .show(ui, |ui| {
+                        egui::Grid::new("trash_list")
+                            .num_columns(2)
+                            .striped(true)
+                            .show(ui, |ui| {
+                                for (_, path, size) in &items {
+                                    ui.label(RichText::new(path.display().to_string()).monospace());
+                                    ui.label(format::size(*size));
+                                    ui.end_row();
+                                }
+                            });
+                    });
+                ui.add_space(6.0);
+                ui.label(format!("Total: {}", format::size(total)));
+            }
             ui.add_space(10.0);
             ui.horizontal(|ui| {
-                if ui.button("Move to Trash").clicked() {
+                let label = if items.len() == 1 {
+                    "Move to Trash".to_owned()
+                } else {
+                    format!("Move {} items to Trash", items.len())
+                };
+                if ui.button(label).clicked() {
                     decision = Some(true);
                 }
                 if ui.button("Cancel").clicked() {
@@ -677,7 +737,7 @@ impl SpaceMongerApp {
         match decision {
             Some(true) => {
                 self.confirm_trash = None;
-                self.start_trash(id, path, size);
+                self.start_trash(items);
             }
             Some(false) => self.confirm_trash = None,
             None => {}
@@ -755,77 +815,130 @@ impl SpaceMongerApp {
         }
     }
 
-    fn start_trash(&mut self, node: NodeId, path: PathBuf, size: u64) {
+    fn start_trash(&mut self, items: Vec<(NodeId, PathBuf, u64)>) {
         let Some(tree) = self.tree.clone() else {
             return;
         };
-        if std::fs::symlink_metadata(&path).is_err() {
-            self.notify(
-                format!("{} no longer exists; rescan to refresh", path.display()),
-                true,
-            );
-            return;
-        }
         let (tx, rx) = mpsc::channel();
-        let p = path.clone();
+        let paths: Vec<PathBuf> = items.iter().map(|i| i.1.clone()).collect();
         std::thread::spawn(move || {
-            let _ = tx.send(actions::move_to_trash(&p));
+            for (i, p) in paths.iter().enumerate() {
+                let res = if std::fs::symlink_metadata(p).is_err() {
+                    Err("it no longer exists; rescan to refresh".to_owned())
+                } else {
+                    actions::move_to_trash(p)
+                };
+                if tx.send((i, res)).is_err() {
+                    break;
+                }
+            }
         });
         self.trash_job = Some(TrashJob {
-            node,
-            path,
-            size,
+            items,
             tree,
             rx,
+            done: 0,
+            moved: 0,
+            moved_bytes: 0,
+            failed: Vec::new(),
         });
     }
 
-    /// Finish a background trash operation once it reports back.
+    /// Apply each item's result as the background trash reports it, and
+    /// report once every item is done.
     fn poll_trash(&mut self) {
-        let Some(job) = &self.trash_job else { return };
-        let res = match job.rx.try_recv() {
-            Ok(r) => r,
-            Err(mpsc::TryRecvError::Empty) => return,
-            Err(mpsc::TryRecvError::Disconnected) => Err("trash worker stopped".to_owned()),
+        let Some(mut job) = self.trash_job.take() else {
+            return;
         };
-        let job = self.trash_job.take().expect("checked above");
-        match res {
-            Ok(()) => {
-                let same_tree = self
-                    .tree
-                    .as_ref()
-                    .is_some_and(|t| Arc::ptr_eq(t, &job.tree));
-                if same_tree {
-                    let mut t = job.tree.write().expect("tree lock poisoned");
-                    let zoom_inside = t.ancestry(self.zoom).contains(&job.node);
-                    let sel_inside = self
-                        .selected
-                        .is_some_and(|s| t.ancestry(s).contains(&job.node));
-                    if zoom_inside {
-                        self.zoom = t.node(job.node).parent.unwrap_or(ROOT);
+        let same_tree = self
+            .tree
+            .as_ref()
+            .is_some_and(|t| Arc::ptr_eq(t, &job.tree));
+        let mut removed = false;
+        loop {
+            let (i, res) = match job.rx.try_recv() {
+                Ok(r) => r,
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    // The worker sends in order, so anything not reported
+                    // was never attempted.
+                    for (node, path, _) in &job.items[job.done..] {
+                        job.failed
+                            .push((*node, path.clone(), "trash worker stopped".to_owned()));
                     }
-                    if sel_inside {
-                        self.selected = None;
+                    job.done = job.items.len();
+                    break;
+                }
+            };
+            job.done += 1;
+            let (node, path, size) = &job.items[i];
+            match res {
+                Ok(()) => {
+                    job.moved += 1;
+                    job.moved_bytes += size;
+                    if same_tree {
+                        let mut t = job.tree.write().expect("tree lock poisoned");
+                        if t.ancestry(self.zoom).contains(node) {
+                            self.zoom = t.node(*node).parent.unwrap_or(ROOT);
+                        }
+                        t.remove(*node);
+                        removed = true;
                     }
-                    t.remove(job.node);
                 }
-                if let Some(root) = &self.root_path {
-                    self.volume_space = volumes::space(root);
-                }
-                self.notify(
-                    format!(
-                        "Moved {} to Trash ({})",
-                        job.path.display(),
-                        format::size(job.size)
-                    ),
-                    false,
-                );
+                Err(e) => job.failed.push((*node, path.clone(), e)),
             }
-            Err(e) => self.notify(
-                format!("Could not move {} to Trash: {e}", job.path.display()),
-                true,
-            ),
         }
+        if removed {
+            let t = job.tree.read().expect("tree lock poisoned");
+            self.selection.retain_alive(&t);
+        }
+        if job.done < job.items.len() {
+            self.trash_job = Some(job);
+            return;
+        }
+
+        if job.moved > 0
+            && let Some(root) = &self.root_path
+        {
+            self.volume_space = volumes::space(root);
+        }
+        let n = job.items.len();
+        let text = match (job.failed.first(), n) {
+            (None, 1) => format!(
+                "Moved {} to Trash ({})",
+                job.items[0].1.display(),
+                format::size(job.moved_bytes)
+            ),
+            (None, _) => format!(
+                "Moved {n} items to Trash ({})",
+                format::size(job.moved_bytes)
+            ),
+            (Some((_, path, e)), 1) => {
+                format!("Could not move {} to Trash: {e}", path.display())
+            }
+            (Some((_, path, e)), _) => {
+                let more = match job.failed.len() - 1 {
+                    0 => String::new(),
+                    m => format!(" (+{m} more)"),
+                };
+                format!(
+                    "Moved {} of {n} ({}). Could not move {}: {e}{more}",
+                    job.moved,
+                    format::size(job.moved_bytes),
+                    path.display()
+                )
+            }
+        };
+        let failed = !job.failed.is_empty();
+        if failed && n > 1 && same_tree {
+            // Leave what failed selected, to retry or look into.
+            let t = job.tree.read().expect("tree lock poisoned");
+            self.selection.clear();
+            for (node, _, _) in &job.failed {
+                self.selection.toggle(&t, *node);
+            }
+        }
+        self.notify(text, failed);
     }
 
     fn filter_bar(&mut self, ui: &mut egui::Ui) {
@@ -969,7 +1082,14 @@ impl SpaceMongerApp {
         if let Some(job) = &self.trash_job {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label(format!("Moving {} to Trash…", job.path.display()));
+                match job.items.as_slice() {
+                    [(_, path, _)] => ui.label(format!("Moving {} to Trash…", path.display())),
+                    items => ui.label(format!(
+                        "Moving {} of {} to Trash…",
+                        (job.done + 1).min(items.len()),
+                        items.len()
+                    )),
+                };
             });
         }
         ui.horizontal(|ui| {
@@ -1027,13 +1147,25 @@ impl SpaceMongerApp {
                     "Folders that could not be read (permissions). Their contents are not counted.",
                 );
             }
-            if let Some(sel) = self.selected {
+            if let Some(sel) = self.selection.single() {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let size = tree.size(sel, self.mode);
                     let share = pct(size, tree.size(self.zoom, self.mode));
                     ui.label(format!(
                         "{}  ·  {}  ·  {share}",
                         tree.path(sel).display(),
+                        format::size(size)
+                    ));
+                });
+            } else if self.selection.len() > 1 {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    // The items can sit in different folders, so the share is
+                    // of the whole scan rather than of the current view.
+                    let size = self.selection.total(tree, self.mode);
+                    let share = pct(size, tree.size(ROOT, self.mode));
+                    ui.label(format!(
+                        "{} items  ·  {}  ·  {share} of scan",
+                        self.selection.len(),
                         format::size(size)
                     ));
                 });
@@ -1124,16 +1256,46 @@ impl SpaceMongerApp {
         }
     }
 
+    /// What the context menu acts on: the whole selection when it was
+    /// opened on a selected box, otherwise just that box.
+    fn menu_targets(&self) -> Vec<NodeId> {
+        match self.menu_target {
+            Some(t) if self.selection.contains(t) => self.selection.items().to_vec(),
+            Some(t) => vec![t],
+            None => Vec::new(),
+        }
+    }
+
+    /// Run `f` on each target, at most `MAX_BULK` of them.
+    fn for_each_capped(&mut self, targets: &[NodeId], mut f: impl FnMut(&mut Self, NodeId)) {
+        for &t in targets.iter().take(MAX_BULK) {
+            f(self, t);
+        }
+        if targets.len() > MAX_BULK {
+            self.notify(
+                format!("Acted on the first {MAX_BULK} of {} items", targets.len()),
+                true,
+            );
+        }
+    }
+
     fn context_menu(&mut self, ui: &mut egui::Ui, tree: &Tree) {
-        let target = self.menu_target;
-        let is_dir = target.is_some_and(|t| tree.node(t).kind == Kind::Dir);
+        let targets = self.menu_targets();
+        let any = !targets.is_empty();
+        let single_dir = match targets.as_slice() {
+            [t] => tree.node(*t).kind == Kind::Dir,
+            _ => false,
+        };
+        // "Open (3 items)" etc. when acting on several.
+        let label = |verb: &str| match targets.len() {
+            0 | 1 => verb.to_owned(),
+            n => format!("{verb} ({n} items)"),
+        };
         if ui
-            .add_enabled(is_dir, egui::Button::new("Zoom in"))
+            .add_enabled(single_dir, egui::Button::new("Zoom in"))
             .clicked()
         {
-            if let Some(t) = target {
-                self.zoom_to(t);
-            }
+            self.zoom_to(targets[0]);
             ui.close();
         }
         if ui
@@ -1152,48 +1314,46 @@ impl SpaceMongerApp {
         }
         ui.separator();
         if ui
-            .add_enabled(target.is_some(), egui::Button::new("Open"))
+            .add_enabled(any, egui::Button::new(label("Open")))
             .clicked()
         {
-            if let Some(t) = target {
-                self.open_node(tree, t);
-            }
+            self.for_each_capped(&targets, |app, t| app.open_node(tree, t));
             ui.close();
         }
-        let reveal = format!("Show in {}", actions::file_manager_name());
-        if ui
-            .add_enabled(target.is_some(), egui::Button::new(reveal))
-            .clicked()
-        {
-            if let Some(t) = target {
-                self.reveal_node(tree, t);
-            }
+        let reveal = label(&format!("Show in {}", actions::file_manager_name()));
+        if ui.add_enabled(any, egui::Button::new(reveal)).clicked() {
+            self.for_each_capped(&targets, |app, t| app.reveal_node(tree, t));
             ui.close();
         }
         if ui
-            .add_enabled(target.is_some(), egui::Button::new(actions::info_label()))
+            .add_enabled(any, egui::Button::new(label(actions::info_label())))
             .clicked()
         {
-            if let Some(t) = target {
-                self.info_node(ui.ctx(), tree, t);
-            }
+            let ctx = ui.ctx().clone();
+            self.for_each_capped(&targets, |app, t| app.info_node(&ctx, tree, t));
             ui.close();
         }
+        let trash_label = match targets.len() {
+            0 | 1 => "Move to Trash…".to_owned(),
+            n => format!("Move {n} items to Trash…"),
+        };
         let trash_btn = ui
-            .add_enabled(self.can_trash(target), egui::Button::new("Move to Trash…"))
+            .add_enabled(self.can_trash(&targets), egui::Button::new(trash_label))
             .on_disabled_hover_text("Not available while scanning");
         if trash_btn.clicked() {
-            self.confirm_trash = target;
+            self.confirm_trash = Some(targets.clone());
             ui.close();
         }
         ui.separator();
         if ui
-            .add_enabled(target.is_some(), egui::Button::new("Copy path"))
+            .add_enabled(any, egui::Button::new(label("Copy path")))
             .clicked()
         {
-            if let Some(t) = target {
-                ui.ctx().copy_text(tree.path(t).display().to_string());
-            }
+            let text: Vec<String> = targets
+                .iter()
+                .map(|&t| tree.path(t).display().to_string())
+                .collect();
+            ui.ctx().copy_text(text.join("\n"));
             ui.close();
         }
     }
@@ -1297,7 +1457,7 @@ impl eframe::App for SpaceMongerApp {
                 self.ensure_layout(t, ui);
                 self.ensure_matches(t);
                 let style = Style {
-                    selected: self.selected,
+                    selected: self.selection.items(),
                     mode: self.mode,
                     colour: self.colour,
                     depth_base: t.depth(self.zoom) as u16,
@@ -1307,7 +1467,13 @@ impl eframe::App for SpaceMongerApp {
                 let resp = &it.response;
 
                 if resp.clicked() {
-                    self.selected = it.hovered;
+                    if ui.input(|i| i.modifiers.command) {
+                        if let Some(h) = it.hovered {
+                            self.toggle_selected(t, h);
+                        }
+                    } else {
+                        self.selection.set_one(it.hovered);
+                    }
                 }
                 if resp.double_clicked()
                     && let Some(h) = it.hovered
@@ -1320,7 +1486,11 @@ impl eframe::App for SpaceMongerApp {
                 }
                 if resp.secondary_clicked() {
                     self.menu_target = it.hovered;
-                    self.selected = it.hovered;
+                    // Right-clicking a selected box keeps the selection, so the
+                    // menu can act on all of it.
+                    if !it.hovered.is_some_and(|h| self.selection.contains(h)) {
+                        self.selection.set_one(it.hovered);
+                    }
                 }
                 if let Some(h) = it.hovered
                     && !resp.context_menu_opened()

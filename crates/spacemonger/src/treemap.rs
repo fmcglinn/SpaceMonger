@@ -26,7 +26,8 @@ pub enum ColourMode {
 
 /// How to draw this frame.
 pub struct Style<'a> {
-    pub selected: Option<NodeId>,
+    /// Selected nodes; each is drawn highlighted.
+    pub selected: &'a [NodeId],
     pub mode: SizeMode,
     pub colour: ColourMode,
     /// Depth of the layout root in the tree, so colours don't shift on zoom.
@@ -80,7 +81,7 @@ pub fn show(ui: &mut egui::Ui, tree: &Tree, layout: &Layout, style: &Style<'_>) 
         let p = painter.with_clip_rect(clip);
 
         let depth = style.depth_base + b.depth;
-        let is_selected = b.node.is_some() && b.node == style.selected;
+        let is_selected = b.node.is_some_and(|n| style.selected.contains(&n));
         let mut shades = match (style.colour, b.node) {
             (ColourMode::Depth, _) => palette::by_depth(depth),
             // A filler takes the colour of the largest entry it stands for.

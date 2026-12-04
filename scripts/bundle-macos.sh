@@ -19,7 +19,14 @@ cd "$(dirname "$0")/.."
 min_macos=11.0
 export MACOSX_DEPLOYMENT_TARGET="$min_macos"
 
+# Crash-report backtraces need the line tables. By default macOS leaves
+# them in the object files under target/, which users don't have. Pack
+# them into a .dSYM instead; std's backtrace finds it only when it sits
+# beside the executable, so it goes in Contents/MacOS.
+export CARGO_PROFILE_RELEASE_SPLIT_DEBUGINFO=packed
+
 bin=target/release/spacemonger
+dsym=target/release/spacemonger.dSYM
 case "${1:-}" in
     --universal)
         for t in aarch64-apple-darwin x86_64-apple-darwin; do
@@ -30,6 +37,12 @@ case "${1:-}" in
         lipo -create -output "$bin" \
             target/aarch64-apple-darwin/release/spacemonger \
             target/x86_64-apple-darwin/release/spacemonger
+        dsym=target/release/spacemonger-universal.dSYM
+        rm -rf "$dsym"
+        cp -RL target/aarch64-apple-darwin/release/spacemonger.dSYM "$dsym"
+        lipo -create -output "$dsym/Contents/Resources/DWARF/spacemonger" \
+            target/aarch64-apple-darwin/release/spacemonger.dSYM/Contents/Resources/DWARF/spacemonger \
+            target/x86_64-apple-darwin/release/spacemonger.dSYM/Contents/Resources/DWARF/spacemonger
         ;;
     "")
         cargo build --release --locked -p spacemonger
@@ -46,6 +59,7 @@ app=target/release/SpaceMonger.app
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$bin" "$app/Contents/MacOS/spacemonger"
+cp -RL "$dsym" "$app/Contents/MacOS/spacemonger.dSYM"
 cp assets/icon.icns "$app/Contents/Resources/SpaceMonger.icns"
 
 cat > "$app/Contents/Info.plist" <<EOF

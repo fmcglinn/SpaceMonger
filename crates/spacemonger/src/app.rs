@@ -15,6 +15,7 @@ use spacemonger_core::volumes::{self, Space};
 
 use crate::actions;
 use crate::autoshot::Autoshot;
+use crate::crash;
 use crate::palette;
 use crate::treemap::{self, ColourMode, Style};
 
@@ -119,6 +120,10 @@ pub struct SpaceMongerApp {
     trash_job: Option<TrashJob>,
     title: String,
     autoshot: Option<Autoshot>,
+    /// Crash reports from earlier runs, waiting to be shown.
+    crash_reports: Vec<crash::Report>,
+    /// Debug aid: panic after the first frame, to test crash reporting.
+    test_panic: bool,
 }
 
 impl SpaceMongerApp {
@@ -157,6 +162,8 @@ impl SpaceMongerApp {
             trash_job: None,
             title: String::new(),
             autoshot: Autoshot::from_env(),
+            crash_reports: crash::pending(),
+            test_panic: std::env::var_os("SPACEMONGER_PANIC").is_some(),
         };
         if let Some(st) = cc.storage {
             app.load_settings(st);
@@ -525,6 +532,80 @@ impl SpaceMongerApp {
             }
             Some(false) => self.confirm_trash = None,
             None => {}
+        }
+    }
+
+    /// Offer the first crash report from an earlier run. A panic can be
+    /// followed by a second report ("panic in a function that cannot
+    /// unwind") as it reaches the windowing code; the first one has the cause.
+    fn crash_dialog(&mut self, ctx: &egui::Context) {
+        let Some(report) = self.crash_reports.first() else {
+            return;
+        };
+        let text = crash::redact(&report.text);
+        let more = self.crash_reports.len() - 1;
+        let mut dismiss = false;
+        let modal = egui::Modal::new(egui::Id::unique("crash_report")).show(ctx, |ui| {
+            ui.set_width(640.0);
+            ui.heading("SpaceMonger quit unexpectedly last time");
+            ui.add_space(6.0);
+            ui.label(
+                "This report stayed on this computer. To report the problem, copy the \
+                 report, then open a GitHub issue and paste it in. Your home folder \
+                 is shown as ~.",
+            );
+            if more > 0 {
+                let what = if more == 1 {
+                    "report is"
+                } else {
+                    "reports are"
+                };
+                ui.label(format!("{more} more {what} in the crash folder."));
+            }
+            ui.add_space(6.0);
+            egui::ScrollArea::both()
+                .max_height(320.0)
+                .max_width(640.0)
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::Label::new(RichText::new(&text).monospace().size(11.0))
+                            .wrap_mode(egui::TextWrapMode::Extend),
+                    );
+                });
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if ui.button("Copy report").clicked() {
+                    ctx.copy_text(text.clone());
+                    self.notice = Some(("Crash report copied".to_owned(), false, Instant::now()));
+                }
+                if ui.button("Open GitHub issue").clicked() {
+                    ctx.copy_text(text.clone());
+                    if let Err(e) = actions::open_url(&report.issue_url()) {
+                        self.notice =
+                            Some((format!("Could not open browser: {e}"), true, Instant::now()));
+                    }
+                }
+                if ui
+                    .button(format!("Show in {}", actions::file_manager_name()))
+                    .clicked()
+                {
+                    let _ = actions::reveal(&report.path);
+                }
+                if ui.button("Dismiss").clicked() {
+                    dismiss = true;
+                }
+            });
+        });
+        if dismiss || modal.should_close() {
+            for r in self.crash_reports.drain(..) {
+                if let Err(e) = crash::mark_seen(&r) {
+                    self.notice = Some((
+                        format!("Could not mark {} as seen: {e}", r.path.display()),
+                        true,
+                        Instant::now(),
+                    ));
+                }
+            }
         }
     }
 
@@ -1016,7 +1097,7 @@ impl eframe::App for SpaceMongerApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll_trash();
-        if self.confirm_trash.is_none() {
+        if self.confirm_trash.is_none() && self.crash_reports.is_empty() {
             self.handle_keys(&ctx);
         }
 
@@ -1100,6 +1181,7 @@ impl eframe::App for SpaceMongerApp {
         if let Some(t) = tree {
             self.confirm_trash_dialog(&ctx, t);
         }
+        self.crash_dialog(&ctx);
         self.update_title(&ctx, tree);
         drop(guard);
         if self.trash_job.is_some() {
@@ -1112,6 +1194,9 @@ impl eframe::App for SpaceMongerApp {
         let done = !self.scanning();
         if let Some(a) = &mut self.autoshot {
             a.tick(&ctx, done);
+        }
+        if self.test_panic && ctx.cumulative_frame_nr() > 0 {
+            panic!("SPACEMONGER_PANIC is set: test crash");
         }
     }
 }

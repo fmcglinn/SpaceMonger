@@ -2,10 +2,17 @@ mod actions;
 mod app;
 mod autoshot;
 mod cli;
+mod crash;
 mod palette;
 mod treemap;
 
 use std::process::ExitCode;
+
+/// Used for the settings and crash-report folders.
+pub const APP_ID: &str = "spacemonger";
+pub const REPO_URL: &str = "https://github.com/fmcglinn/SpaceMonger";
+/// The SpaceMonger 1.4 source this port follows.
+pub const ORIGINAL_URL: &str = "https://github.com/seanofw/spacemonger1";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -21,6 +28,7 @@ fn main() -> ExitCode {
         }
     };
 
+    crash::install();
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("SpaceMonger")
@@ -29,7 +37,7 @@ fn main() -> ExitCode {
         ..Default::default()
     };
     match eframe::run_native(
-        "spacemonger",
+        APP_ID,
         options,
         Box::new(move |cc| Ok(Box::new(app::SpaceMongerApp::new(cc, path)))),
     ) {

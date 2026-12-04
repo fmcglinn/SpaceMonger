@@ -57,6 +57,9 @@ const LIVE_RELAYOUT: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct LayoutKey {
+    /// Which scan's tree the layout was built from. Node ids from one scan
+    /// mean nothing in another, so a layout is never reused across scans.
+    scan: u64,
     zoom: NodeId,
     w: i32,
     h: i32,
@@ -64,6 +67,18 @@ struct LayoutKey {
     density: i32,
     header: i32,
     generation: u64,
+}
+
+impl LayoutKey {
+    /// Whether a layout built for `old` can still be drawn for `self`: the same
+    /// key, or (while `throttled`) the same scan with only new data added.
+    fn can_reuse(self, old: LayoutKey, throttled: bool) -> bool {
+        let only_data_changed = LayoutKey {
+            generation: old.generation,
+            ..self
+        } == old;
+        old == self || (only_data_changed && throttled)
+    }
 }
 
 struct TrashJob {
@@ -84,6 +99,8 @@ pub struct SpaceMongerApp {
     root_path: Option<PathBuf>,
     scan: Option<Scan>,
     tree: Option<Arc<RwLock<Tree>>>,
+    /// Bumped each time `tree` is replaced by a new scan; keys the caches below.
+    scan_id: u64,
     started: Instant,
     finished_in: Option<Duration>,
 
@@ -108,7 +125,8 @@ pub struct SpaceMongerApp {
     /// Bumped whenever the filter settings change.
     filter_version: u64,
     matches: Option<Matches>,
-    matches_key: Option<(u64, SizeMode, u64)>,
+    /// Scan id, tree generation, size mode and filter version `matches` was built for.
+    matches_key: Option<(u64, u64, SizeMode, u64)>,
     matches_at: Instant,
 
     layout: Layout,
@@ -145,6 +163,7 @@ impl SpaceMongerApp {
             root_path: None,
             scan: None,
             tree: None,
+            scan_id: 0,
             started: Instant::now(),
             finished_in: None,
             zoom: ROOT,
@@ -204,6 +223,7 @@ impl SpaceMongerApp {
         match Scan::start(&path, ScanOptions::default()) {
             Ok(scan) => {
                 self.tree = Some(Arc::clone(&scan.tree));
+                self.scan_id += 1;
                 self.scan = Some(scan);
                 self.volume_space = volumes::space(&path);
                 self.last_path = Some(path.clone());
@@ -284,10 +304,13 @@ impl SpaceMongerApp {
         p
     }
 
-    fn ensure_layout(&mut self, tree: &Tree, ui: &egui::Ui) {
+    /// `scan` is the id of the scan `tree` came from. Callers pass the id read
+    /// with the tree's lock, since a rescan earlier in the frame changes `self.scan_id`.
+    fn ensure_layout(&mut self, tree: &Tree, scan: u64, ui: &egui::Ui) {
         let size = ui.available_size();
         let params = self.params(ui);
         let key = LayoutKey {
+            scan,
             zoom: self.zoom,
             w: size.x.floor() as i32 - 1,
             h: size.y.floor() as i32 - 1,
@@ -296,14 +319,10 @@ impl SpaceMongerApp {
             header: params.header,
             generation: tree.generation(),
         };
-        if let Some(old) = self.layout_key {
-            let only_data_changed = LayoutKey {
-                generation: old.generation,
-                ..key
-            } == old;
-            if old == key || (only_data_changed && self.layout_at.elapsed() < LIVE_RELAYOUT) {
-                return;
-            }
+        if let Some(old) = self.layout_key
+            && key.can_reuse(old, self.layout_at.elapsed() < LIVE_RELAYOUT)
+        {
+            return;
         }
         self.layout = layout(
             tree,
@@ -997,15 +1016,15 @@ impl SpaceMongerApp {
     }
 
     /// Re-evaluate the filter when it or the tree changed (throttled while scanning).
-    fn ensure_matches(&mut self, tree: &Tree) {
+    fn ensure_matches(&mut self, tree: &Tree, scan: u64) {
         if !self.filter.is_active() || self.filter_error.is_some() {
             self.matches = None;
             self.matches_key = None;
             return;
         }
-        let key = (tree.generation(), self.mode, self.filter_version);
+        let key = (scan, tree.generation(), self.mode, self.filter_version);
         if let Some(old) = self.matches_key {
-            let only_data = old.1 == key.1 && old.2 == key.2;
+            let only_data = old.0 == key.0 && old.2 == key.2 && old.3 == key.3;
             if old == key || (only_data && self.matches_at.elapsed() < LIVE_RELAYOUT) {
                 return;
             }
@@ -1424,6 +1443,9 @@ impl eframe::App for SpaceMongerApp {
             .as_ref()
             .map(|t| t.read().expect("tree lock poisoned"));
         let tree = guard.as_deref();
+        // The scan `tree` belongs to. A rescan later in this frame replaces
+        // `self.tree` and bumps `self.scan_id`, but this frame keeps drawing `tree`.
+        let frame_scan = self.scan_id;
 
         if let Some(t) = tree {
             self.resolve_pending_zoom(t);
@@ -1454,8 +1476,8 @@ impl eframe::App for SpaceMongerApp {
                     self.welcome(ui);
                     return;
                 };
-                self.ensure_layout(t, ui);
-                self.ensure_matches(t);
+                self.ensure_layout(t, frame_scan, ui);
+                self.ensure_matches(t, frame_scan);
                 let style = Style {
                     selected: self.selection.items(),
                     mode: self.mode,
@@ -1526,5 +1548,38 @@ impl eframe::App for SpaceMongerApp {
         if self.test_panic && ctx.cumulative_frame_nr() > 0 {
             panic!("SPACEMONGER_PANIC is set: test crash");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(scan: u64, generation: u64) -> LayoutKey {
+        LayoutKey {
+            scan,
+            zoom: ROOT,
+            w: 800,
+            h: 600,
+            mode: SizeMode::Allocated,
+            density: 0,
+            header: 16,
+            generation,
+        }
+    }
+
+    #[test]
+    fn layout_reused_while_throttled_within_one_scan() {
+        assert!(key(1, 20).can_reuse(key(1, 10), true));
+        assert!(!key(1, 20).can_reuse(key(1, 10), false));
+        assert!(key(1, 10).can_reuse(key(1, 10), false));
+    }
+
+    #[test]
+    fn layout_never_reused_across_scans() {
+        // A rescan's new tree: the old layout's node ids may not exist in it.
+        assert!(!key(2, 1).can_reuse(key(1, 33441), true));
+        // Even when a finished rescan reaches the same generation.
+        assert!(!key(2, 10).can_reuse(key(1, 10), false));
     }
 }

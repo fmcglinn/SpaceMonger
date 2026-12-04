@@ -125,9 +125,8 @@ pub struct SpaceMongerApp {
     /// Bumped whenever the filter settings change.
     filter_version: u64,
     matches: Option<Matches>,
-    /// Scan id, tree generation, size mode and filter version `matches` was built for.
+    /// Layout (scan id and generation), size mode and filter version `matches` was built for.
     matches_key: Option<(u64, u64, SizeMode, u64)>,
-    matches_at: Instant,
 
     layout: Layout,
     layout_key: Option<LayoutKey>,
@@ -182,7 +181,6 @@ impl SpaceMongerApp {
             filter_version: 0,
             matches: None,
             matches_key: None,
-            matches_at: Instant::now(),
             layout: Layout::default(),
             layout_key: None,
             layout_at: Instant::now(),
@@ -1016,22 +1014,31 @@ impl SpaceMongerApp {
     }
 
     /// Re-evaluate the filter when it or the tree changed (throttled while scanning).
-    fn ensure_matches(&mut self, tree: &Tree, scan: u64) {
+    ///
+    /// Call after `ensure_layout`. The matches are rebuilt whenever the layout
+    /// is, so their flags always cover every node the layout draws. They have
+    /// no throttle of their own: one that lagged the layout's left the flags
+    /// shorter than the node ids being drawn.
+    fn ensure_matches(&mut self, tree: &Tree) {
+        let Some(layout) = self.layout_key else {
+            return;
+        };
         if !self.filter.is_active() || self.filter_error.is_some() {
             self.matches = None;
             self.matches_key = None;
             return;
         }
-        let key = (scan, tree.generation(), self.mode, self.filter_version);
-        if let Some(old) = self.matches_key {
-            let only_data = old.0 == key.0 && old.2 == key.2 && old.3 == key.3;
-            if old == key || (only_data && self.matches_at.elapsed() < LIVE_RELAYOUT) {
-                return;
-            }
+        let key = (
+            layout.scan,
+            layout.generation,
+            self.mode,
+            self.filter_version,
+        );
+        if self.matches_key == Some(key) {
+            return;
         }
         self.matches = Some(self.filter.apply(tree, self.mode, SystemTime::now()));
         self.matches_key = Some(key);
-        self.matches_at = Instant::now();
     }
 
     /// Swatch, name and share of the view for each file category present.
@@ -1477,7 +1484,7 @@ impl eframe::App for SpaceMongerApp {
                     return;
                 };
                 self.ensure_layout(t, frame_scan, ui);
-                self.ensure_matches(t, frame_scan);
+                self.ensure_matches(t);
                 let style = Style {
                     selected: self.selection.items(),
                     mode: self.mode,

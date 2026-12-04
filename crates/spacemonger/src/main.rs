@@ -6,6 +6,7 @@ mod crash;
 mod palette;
 mod selection;
 mod treemap;
+mod update;
 
 use std::process::ExitCode;
 

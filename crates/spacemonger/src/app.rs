@@ -19,6 +19,7 @@ use crate::crash;
 use crate::palette;
 use crate::selection::{Selection, Toggle};
 use crate::treemap::{self, ColourMode, Style};
+use crate::update::{self, Consent, InstallKind, Release, Updater};
 
 const MB: u64 = 1024 * 1024;
 const SIZE_CHOICES: [(&str, Option<u64>); 5] = [
@@ -153,6 +154,8 @@ pub struct SpaceMongerApp {
     /// Debug aid: panic after the first frame, to test crash reporting.
     test_panic: bool,
     show_about: bool,
+    /// Opt-in check for a newer release.
+    updater: Updater,
 }
 
 impl SpaceMongerApp {
@@ -197,10 +200,12 @@ impl SpaceMongerApp {
             crash_reports: crash::pending(),
             test_panic: std::env::var_os("SPACEMONGER_PANIC").is_some(),
             show_about: std::env::var_os("SPACEMONGER_ABOUT").is_some(),
+            updater: Updater::load(|_| None),
         };
         if let Some(st) = cc.storage {
             app.load_settings(st);
         }
+        app.updater.fake_from_env();
         if let Some(p) = path {
             app.start_scan(p);
             // Debug aid alongside SPACEMONGER_SCREENSHOT: open zoomed into this subfolder.
@@ -459,6 +464,26 @@ impl SpaceMongerApp {
                     let url = format!("{}/issues/new", crate::REPO_URL);
                     ui.ctx().open_url(egui::OpenUrl::new_tab(url));
                 }
+                ui.separator();
+                let checking = self.updater.checking();
+                if ui
+                    .add_enabled(!checking, egui::Button::new("Check for Updates Now"))
+                    .clicked()
+                {
+                    ui.close();
+                    self.updater.start(ui.ctx(), true);
+                }
+                let mut auto = self.updater.consent == Consent::On;
+                if ui
+                    .checkbox(&mut auto, "Check for updates daily")
+                    .on_hover_text(
+                        "Asks api.github.com for the latest release. Nothing else is sent.",
+                    )
+                    .changed()
+                {
+                    self.updater.consent = if auto { Consent::On } else { Consent::Off };
+                }
+                ui.separator();
                 if let Some(dir) = crash::dir()
                     && ui.button("Show crash reports").clicked()
                 {
@@ -470,6 +495,79 @@ impl SpaceMongerApp {
                 }
             });
         });
+    }
+
+    /// A newer release is out: say so, and how to get it.
+    fn update_banner(&mut self, ui: &mut egui::Ui, rel: &Release) {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(format!("SpaceMonger {} is available", rel.version)).strong());
+            if !rel.notes.is_empty() {
+                let notes: String = rel.notes.chars().take(1500).collect();
+                ui.label(RichText::new("What's new").underline())
+                    .on_hover_text(notes);
+            }
+            match self.updater.install_kind() {
+                InstallKind::Homebrew => {
+                    if ui
+                        .button("Copy upgrade command")
+                        .on_hover_text(update::BREW_UPGRADE)
+                        .clicked()
+                    {
+                        ui.ctx().copy_text(update::BREW_UPGRADE.to_owned());
+                        self.notify(format!("Copied: {}", update::BREW_UPGRADE), false);
+                    }
+                }
+                InstallKind::Deb | InstallKind::Direct => {
+                    if ui.button("Download…").clicked() {
+                        ui.ctx().open_url(egui::OpenUrl::new_tab(&rel.url));
+                    }
+                }
+            }
+            if ui.button("Skip this version").clicked() {
+                self.updater.skip_available();
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .small_button("Hide")
+                    .on_hover_text("Hide until next launch")
+                    .clicked()
+                {
+                    self.updater.hidden = true;
+                }
+            });
+        });
+    }
+
+    /// Ask once whether to check for updates. Nothing is sent until the
+    /// user says yes.
+    fn update_consent(&mut self, ctx: &egui::Context) {
+        if self.updater.consent != Consent::Unset
+            || !self.crash_reports.is_empty()
+            || self.autoshot.is_some()
+        {
+            return;
+        }
+        egui::Window::new("Check for updates?")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::RIGHT_BOTTOM, [-12.0, -40.0])
+            .show(ctx, |ui| {
+                ui.set_max_width(320.0);
+                ui.label(
+                    "SpaceMonger can ask GitHub once a day whether a newer version is \
+                     out. Only that request is made; nothing about this computer or \
+                     its files is sent. You can change this in the Help menu.",
+                );
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Check daily").clicked() {
+                        self.updater.consent = Consent::On;
+                    }
+                    if ui.button("Don't check").clicked() {
+                        self.updater.consent = Consent::Off;
+                    }
+                });
+            });
     }
 
     fn about_window(&mut self, ctx: &egui::Context) {
@@ -579,6 +677,7 @@ impl SpaceMongerApp {
             self.density = d.clamp(-3, 3);
         }
         self.last_path = get("last_path").map(PathBuf::from);
+        self.updater = Updater::load(get);
     }
 
     /// Menu of volumes, with used and free space, plus the last folder.
@@ -1433,12 +1532,17 @@ impl eframe::App for SpaceMongerApp {
         if let Some(p) = &self.last_path {
             storage.set_string("last_path", p.display().to_string());
         }
+        self.updater.save(storage);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll_trash();
         self.poll_info();
+        if let Some((text, is_error)) = self.updater.poll() {
+            self.notify(text, is_error);
+        }
+        self.updater.tick(&ctx);
         if self.confirm_trash.is_none() && self.crash_reports.is_empty() {
             self.handle_keys(&ctx);
         }
@@ -1473,6 +1577,12 @@ impl eframe::App for SpaceMongerApp {
             }
             ui.add_space(2.0);
         });
+
+        if let Some(rel) = self.updater.available.clone()
+            && !self.updater.hidden
+        {
+            egui::Panel::top("update").show(ui, |ui| self.update_banner(ui, &rel));
+        }
 
         egui::Panel::bottom("status").show(ui, |ui| self.status_bar(ui, tree));
 
@@ -1539,6 +1649,7 @@ impl eframe::App for SpaceMongerApp {
         }
         self.about_window(&ctx);
         self.crash_dialog(&ctx);
+        self.update_consent(&ctx);
         self.update_title(&ctx, tree);
         drop(guard);
         if self.trash_job.is_some() {

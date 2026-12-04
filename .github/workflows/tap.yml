@@ -1,0 +1,60 @@
+name: tap
+
+# When a release is published, point the Homebrew cask in
+# fmcglinn/homebrew-tap at its .dmg. Needs the TAP_TOKEN secret: a
+# fine-grained token with Contents read/write on that repository only.
+# Without it the job notes that and does nothing.
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  cask:
+    runs-on: ubuntu-latest
+    env:
+      TAP_TOKEN: ${{ secrets.TAP_TOKEN }}
+      TAG: ${{ github.event.release.tag_name }}
+    steps:
+      - name: Check for the tap token
+        if: env.TAP_TOKEN == ''
+        run: echo "::notice::TAP_TOKEN is not set; the Homebrew cask was not updated"
+      - name: Read the release
+        id: rel
+        if: env.TAP_TOKEN != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          echo "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$' || {
+            echo "::error::unexpected tag '$TAG'"
+            exit 1
+          }
+          version=${TAG#v}
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --pattern "SpaceMonger-$version-macos-universal.dmg"
+          sha=$(sha256sum "SpaceMonger-$version-macos-universal.dmg" | cut -d' ' -f1)
+          echo "version=$version" >>"$GITHUB_OUTPUT"
+          echo "sha=$sha" >>"$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: env.TAP_TOKEN != ''
+        with:
+          repository: fmcglinn/homebrew-tap
+          token: ${{ secrets.TAP_TOKEN }}
+          path: tap
+      - name: Update and push the cask
+        if: env.TAP_TOKEN != ''
+        working-directory: tap
+        env:
+          VERSION: ${{ steps.rel.outputs.version }}
+          SHA: ${{ steps.rel.outputs.sha }}
+        run: |
+          sed -i -e "s/^  version \".*\"/  version \"$VERSION\"/" \
+                 -e "s/^  sha256 \".*\"/  sha256 \"$SHA\"/" Casks/spacemonger.rb
+          git diff --exit-code --quiet && { echo "cask already at $VERSION"; exit 0; }
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "spacemonger $VERSION"
+          git push

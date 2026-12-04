@@ -1,0 +1,166 @@
+name: release
+
+# A pushed tag vX.Y.Z builds every platform and creates a draft GitHub
+# release, which is published by hand after checking it. Running the
+# workflow by hand (workflow_dispatch) builds the same files as workflow
+# artifacts and publishes nothing: a dry run.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: v
+        name: Tag matches Cargo.toml
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+              echo "::error::tag $GITHUB_REF_NAME does not match Cargo.toml version $version"
+              exit 1
+            fi
+            scripts/release-notes.sh "$version" >/dev/null
+          fi
+          echo "version=$version" >>"$GITHUB_OUTPUT"
+
+  checks:
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    needs: [version, checks]
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - os: macos-latest
+            name: macos
+          - os: windows-latest
+            name: windows
+          # The oldest hosted Ubuntu, so the binary needs the oldest glibc.
+          - os: ubuntu-22.04
+            name: linux
+    runs-on: ${{ matrix.os }}
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+          targets: ${{ runner.os == 'macOS' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: release
+
+      # macOS: universal .app with its .dSYM, in a .dmg and a .zip.
+      - name: Build SpaceMonger.app
+        if: runner.os == 'macOS'
+        run: scripts/bundle-macos.sh --universal
+      - name: Sign and notarise the app
+        if: runner.os == 'macOS'
+        env:
+          APPLE_CERT_P12: ${{ secrets.APPLE_CERT_P12 }}
+          APPLE_CERT_PASSWORD: ${{ secrets.APPLE_CERT_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: scripts/sign-macos.sh app target/release/SpaceMonger.app
+      - name: Package for macOS
+        if: runner.os == 'macOS'
+        run: |
+          mkdir -p dist stage
+          cp -R target/release/SpaceMonger.app stage/
+          ln -s /Applications stage/Applications
+          hdiutil create -volname SpaceMonger -srcfolder stage -format UDZO -ov \
+            "dist/SpaceMonger-$VERSION-macos-universal.dmg"
+          ditto -c -k --keepParent target/release/SpaceMonger.app \
+            "dist/SpaceMonger-$VERSION-macos-universal.zip"
+      - name: Sign and notarise the disk image
+        if: runner.os == 'macOS'
+        env:
+          APPLE_CERT_P12: ${{ secrets.APPLE_CERT_P12 }}
+          APPLE_CERT_PASSWORD: ${{ secrets.APPLE_CERT_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: scripts/sign-macos.sh dmg "dist/SpaceMonger-$VERSION-macos-universal.dmg"
+
+      # Windows: the exe and its .pdb (crash-report line numbers) in a .zip.
+      - name: Build and package for Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cargo build --release --locked -p spacemonger
+          $dir = "SpaceMonger-$env:VERSION"
+          New-Item -ItemType Directory -Force -Path dist, $dir | Out-Null
+          Copy-Item target/release/spacemonger.exe, target/release/spacemonger.pdb, README.md, LICENSE -Destination $dir
+          Compress-Archive -Path $dir -DestinationPath "dist/SpaceMonger-$env:VERSION-windows-x86_64.zip"
+      # Code signing for Windows goes here once a certificate exists; see RELEASING.md.
+
+      # Linux: a .tar.gz and a .deb. The debug sections are compressed,
+      # which keeps crash-report line numbers at under half the size.
+      - name: Build and package for Linux
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update && sudo apt-get install -y libxkbcommon-dev
+          cargo build --release --locked -p spacemonger
+          objcopy --compress-debug-sections=zlib target/release/spacemonger
+          dir=SpaceMonger-$VERSION
+          mkdir -p dist "$dir"
+          cp target/release/spacemonger README.md LICENSE assets/icon-256.png "$dir/"
+          tar -czf "dist/$dir-linux-x86_64.tar.gz" "$dir"
+          cp "$(scripts/package-deb.sh)" dist/
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-${{ matrix.name }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: [version, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+      - name: Create the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          (cd dist && sha256sum -- * >SHA256SUMS && cat SHA256SUMS)
+          scripts/release-notes.sh "$VERSION" >notes.md
+          gh release create "v$VERSION" dist/* \
+            --draft --verify-tag \
+            --title "SpaceMonger $VERSION" \
+            --notes-file notes.md

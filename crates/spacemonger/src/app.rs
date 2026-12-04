@@ -124,6 +124,7 @@ pub struct SpaceMongerApp {
     crash_reports: Vec<crash::Report>,
     /// Debug aid: panic after the first frame, to test crash reporting.
     test_panic: bool,
+    show_about: bool,
 }
 
 impl SpaceMongerApp {
@@ -164,6 +165,7 @@ impl SpaceMongerApp {
             autoshot: Autoshot::from_env(),
             crash_reports: crash::pending(),
             test_panic: std::env::var_os("SPACEMONGER_PANIC").is_some(),
+            show_about: std::env::var_os("SPACEMONGER_ABOUT").is_some(),
         };
         if let Some(st) = cc.storage {
             app.load_settings(st);
@@ -348,6 +350,114 @@ impl SpaceMongerApp {
         {
             self.zoom_to(s);
         }
+    }
+
+    fn menu_bar(&mut self, ui: &mut egui::Ui, tree: Option<&Tree>) {
+        egui::MenuBar::new().ui(ui, |ui| {
+            ui.menu_button("File", |ui| {
+                if ui.button("Open folder…").clicked() {
+                    ui.close();
+                    self.open_dialog();
+                }
+                ui.menu_button("Open drive", |ui| self.open_menu(ui));
+                ui.separator();
+                if self.scanning() {
+                    if ui.button("Stop scan").clicked() {
+                        ui.close();
+                        self.cancel_scan();
+                    }
+                } else if ui
+                    .add_enabled(tree.is_some(), egui::Button::new("Rescan"))
+                    .clicked()
+                {
+                    ui.close();
+                    self.rescan(tree);
+                }
+                ui.separator();
+                if ui.button("Quit").clicked() {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            });
+            ui.menu_button("View", |ui| {
+                let can_up = self.zoom != ROOT;
+                if ui
+                    .add_enabled(can_up, egui::Button::new("Zoom out"))
+                    .clicked()
+                    && let Some(t) = tree
+                {
+                    ui.close();
+                    self.zoom_out(t);
+                }
+                if ui
+                    .add_enabled(can_up, egui::Button::new("Zoom to top"))
+                    .clicked()
+                {
+                    ui.close();
+                    self.zoom_to(ROOT);
+                }
+                ui.separator();
+                ui.radio_value(&mut self.mode, SizeMode::Allocated, "Size on disk");
+                ui.radio_value(&mut self.mode, SizeMode::Apparent, "File length");
+                ui.separator();
+                ui.radio_value(&mut self.colour, ColourMode::Depth, "Colour by depth");
+                ui.radio_value(&mut self.colour, ColourMode::FileType, "Colour by type");
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label("Density");
+                    ui.add(egui::Slider::new(&mut self.density, -3..=3).show_value(false));
+                });
+            });
+            ui.menu_button("Help", |ui| {
+                if ui.button("About SpaceMonger").clicked() {
+                    ui.close();
+                    self.show_about = true;
+                }
+                ui.separator();
+                if ui.button("SpaceMonger on GitHub").clicked() {
+                    ui.close();
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(crate::REPO_URL));
+                }
+                if ui.button("Report a problem").clicked() {
+                    ui.close();
+                    let url = format!("{}/issues/new", crate::REPO_URL);
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                }
+                if let Some(dir) = crash::dir()
+                    && ui.button("Show crash reports").clicked()
+                {
+                    ui.close();
+                    let shown = std::fs::create_dir_all(&dir).and_then(|()| actions::open(&dir));
+                    if let Err(e) = shown {
+                        self.notify(format!("Could not open {}: {e}", dir.display()), true);
+                    }
+                }
+            });
+        });
+    }
+
+    fn about_window(&mut self, ctx: &egui::Context) {
+        egui::Window::new("About SpaceMonger")
+            .open(&mut self.show_about)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(4.0);
+                    ui.heading(RichText::new("SpaceMonger").size(24.0).strong());
+                    ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
+                    ui.add_space(8.0);
+                    ui.label("See what's using your disk.");
+                    ui.add_space(8.0);
+                    ui.hyperlink_to("SpaceMonger on GitHub", crate::REPO_URL);
+                    ui.add_space(8.0);
+                    ui.label("A Rust port of SpaceMonger 1.4 by Sean Werkema.");
+                    ui.hyperlink_to("SpaceMonger 1.4 source", crate::ORIGINAL_URL);
+                    ui.add_space(8.0);
+                    ui.label(RichText::new("MIT licence").weak());
+                    ui.add_space(4.0);
+                });
+            });
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui, tree: Option<&Tree>) {
@@ -580,10 +690,7 @@ impl SpaceMongerApp {
                 }
                 if ui.button("Open GitHub issue").clicked() {
                     ctx.copy_text(text.clone());
-                    if let Err(e) = actions::open_url(&report.issue_url()) {
-                        self.notice =
-                            Some((format!("Could not open browser: {e}"), true, Instant::now()));
-                    }
+                    ctx.open_url(egui::OpenUrl::new_tab(report.issue_url()));
                 }
                 if ui
                     .button(format!("Show in {}", actions::file_manager_name()))
@@ -1113,6 +1220,7 @@ impl eframe::App for SpaceMongerApp {
             self.resolve_pending_zoom(t);
         }
 
+        egui::Panel::top("menu_bar").show(ui, |ui| self.menu_bar(ui, tree));
         egui::Panel::top("toolbar").show(ui, |ui| {
             ui.add_space(2.0);
             self.toolbar(ui, tree);
@@ -1181,6 +1289,7 @@ impl eframe::App for SpaceMongerApp {
         if let Some(t) = tree {
             self.confirm_trash_dialog(&ctx, t);
         }
+        self.about_window(&ctx);
         self.crash_dialog(&ctx);
         self.update_title(&ctx, tree);
         drop(guard);

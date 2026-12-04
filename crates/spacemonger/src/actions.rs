@@ -37,11 +37,6 @@ pub fn open(path: &Path) -> io::Result<()> {
     }
 }
 
-/// Open a web link in the default browser.
-pub fn open_url(url: &str) -> io::Result<()> {
-    open(Path::new(url))
-}
-
 /// Show the item selected in the file manager.
 pub fn reveal(path: &Path) -> io::Result<()> {
     #[cfg(target_os = "macos")]

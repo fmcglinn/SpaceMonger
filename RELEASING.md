@@ -13,7 +13,7 @@
 5. Check the draft: download a file or two, compare checksums, read the notes.
    Then publish it.
 6. Publishing triggers `.github/workflows/tap.yml`, which updates the cask
-   in `fmcglinn/homebrew-tap` (once `TAP_TOKEN` is set).
+   in `fmcglinn/homebrew-tap` (once the tap app is set up, below).
 
 To build all the files without releasing, run the release workflow by hand
 (Actions → release → Run workflow). The files are kept as workflow artifacts.
@@ -34,9 +34,36 @@ after replacing `assets/icon.png`.
 
 | Secret | Used by | Purpose |
 |---|---|---|
-| `TAP_TOKEN` | tap.yml | Fine-grained token, Contents read/write on `fmcglinn/homebrew-tap` only. |
+| `TAP_APP_PRIVATE_KEY` | tap.yml | Private key of the tap GitHub App (the whole .pem). |
 | `APPLE_CERT_P12`, `APPLE_CERT_PASSWORD`, `APPLE_SIGNING_IDENTITY` | release.yml | Developer ID Application certificate (base64 .p12), its password, and its name. |
 | `APPLE_API_KEY_P8`, `APPLE_API_KEY_ID`, `APPLE_API_ISSUER` | release.yml | App Store Connect API key for notarisation (base64 .p8). |
+
+Plus one repository **variable** (not secret): `TAP_APP_CLIENT_ID`, the
+tap app's client ID.
+
+## The tap GitHub App
+
+tap.yml pushes to `fmcglinn/homebrew-tap` as a GitHub App, so no long-lived
+token is stored. Each run gets a token that lasts an hour, is limited to the
+tap repository, and is revoked when the job ends. To set it up:
+
+1. GitHub → Settings → Developer settings → GitHub Apps → New GitHub App.
+   Name it (e.g. `spacemonger-tap`), set any homepage URL, untick Webhook
+   → Active, and give it **Repository permissions → Contents: Read and
+   write** and nothing else. "Only on this account".
+2. On the app's page, note the **Client ID** and generate a **private key**
+   (a .pem downloads).
+3. Install the app on your account and choose **Only select repositories →
+   homebrew-tap**.
+4. In SpaceMonger: Settings → Secrets and variables → Actions. Add the
+   variable `TAP_APP_CLIENT_ID` and the secret `TAP_APP_PRIVATE_KEY` (paste
+   the .pem), or from the CLI:
+   `gh variable set TAP_APP_CLIENT_ID --repo fmcglinn/SpaceMonger` and
+   `gh secret set TAP_APP_PRIVATE_KEY --repo fmcglinn/SpaceMonger < key.pem`.
+   Then delete the downloaded .pem.
+
+The cask commits appear as `<app-name>[bot]`. To rotate, generate a new key
+on the app's page, update the secret and delete the old key.
 
 ## Turning on signing later
 

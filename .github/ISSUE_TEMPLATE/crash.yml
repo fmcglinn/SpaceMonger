@@ -1,0 +1,38 @@
+# Field ids match the query parameters the app's "Open GitHub issue"
+# button fills in (crates/spacemonger/src/crash.rs, issue_url).
+name: Crash report
+description: SpaceMonger quit unexpectedly
+title: "Crash: "
+body:
+  - type: input
+    id: version
+    attributes:
+      label: Version
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: OS and architecture
+    validations:
+      required: true
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: The panic message and where it happened.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: What were you doing?
+      description: The folder or drive being scanned, and the last thing you clicked or pressed.
+  - type: textarea
+    id: report
+    attributes:
+      label: Crash report
+      description: Paste the report the app copied for you. Check it first for anything you'd rather not share.
+      render: text
+    validations:
+      required: true

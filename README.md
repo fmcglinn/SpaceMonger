@@ -40,6 +40,22 @@ spacemonger --dump / --top 20 [--apparent] [--cross-fs]   # print the largest fi
 The view fills in while the scan runs. Esc stops a scan, F5 or Cmd+R
 rescans.
 
+The File, View and Help menus hold the same actions. Help has About,
+links to this repo, and the crash reports folder.
+
+### Crash reports
+
+If SpaceMonger panics, it writes a report (message, location, version,
+OS and backtrace) to a `crashes` folder beside its saved settings:
+
+- macOS: `~/Library/Application Support/spacemonger/crashes`
+- Linux: `~/.local/share/spacemonger/crashes`
+- Windows: `%APPDATA%\spacemonger\data\crashes`
+
+The next launch shows the report with your home folder replaced by `~`.
+From there you can copy it, open a pre-filled GitHub issue and paste it
+in, or dismiss it. The app never sends anything itself.
+
 ### What gets counted
 
 - Symlinks are recorded but not followed.
@@ -60,6 +76,12 @@ then quits. These variables also apply:
 - `SPACEMONGER_ZOOM=<relative path>` opens zoomed into that folder.
 - `SPACEMONGER_FILTER=<pattern>` starts with that filter.
 - `SPACEMONGER_COLOUR=type` starts in file-type colours.
+
+These work with or without a path:
+
+- `SPACEMONGER_ABOUT=1` opens the About window at start.
+- `SPACEMONGER_PANIC=1` panics after the first frame, to test crash
+  reporting.
 
 ## Layout
 

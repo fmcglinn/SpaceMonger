@@ -55,7 +55,7 @@ impl Autoshot {
 }
 
 fn write_bmp(path: &Path, img: &ColorImage) -> std::io::Result<()> {
-    let [w, h] = img.size;
+    let [w, h] = img.resolution();
     let row = w * 4;
     let data_len = row * h;
     let mut out = Vec::with_capacity(54 + data_len);
@@ -69,7 +69,7 @@ fn write_bmp(path: &Path, img: &ColorImage) -> std::io::Result<()> {
     out.extend_from_slice(&1u16.to_le_bytes());
     out.extend_from_slice(&32u16.to_le_bytes());
     out.extend_from_slice(&[0u8; 24]);
-    for px in &img.pixels {
+    for px in img.pixels() {
         let [r, g, b, a] = px.to_srgba_unmultiplied();
         out.extend_from_slice(&[b, g, r, a]);
     }
